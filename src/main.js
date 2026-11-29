@@ -596,7 +596,7 @@ async function restoreHwp(saved, sessionState) {
 function afterOpen() {
   $('empty').hidden = true;
   $('doc-title').textContent = state.fileName;
-  document.title = `${state.fileName} – PDF 편집기`;
+  document.title = `${state.fileName} – PDF·한글 편집기`;
   state.fitMode = true;
   fitWidth(true);
   setTab('view');
@@ -724,8 +724,8 @@ async function closeDocument() {
   history.saved = -1;
   rebuild();
   $('empty').hidden = false;
-  $('doc-title').textContent = 'PDF 편집기';
-  document.title = 'PDF 편집기';
+  $('doc-title').textContent = 'PDF·한글 편집기';
+  document.title = 'PDF·한글 편집기';
   openPanel(false);
   showRestoreCard();
 }
@@ -1800,6 +1800,8 @@ async function deletePage() {
 // ---------------------------------------------------------------------------
 
 let thumbQueue = Promise.resolve();
+// A thumbnail is cancelled when its page is deleted or redrawn; that is not an error.
+const logRenderError = (err) => { if (err?.name !== 'RenderingCancelledException') console.error(err); };
 const thumbIo = new IntersectionObserver((entries) => {
   for (const e of entries) {
     if (!e.isIntersecting) continue;
@@ -1807,7 +1809,7 @@ const thumbIo = new IntersectionObserver((entries) => {
     const pg = pageById(e.target.dataset.pageId);
     if (pg) {
       const frame = e.target.querySelector('.thumb-box');
-      thumbQueue = thumbQueue.then(() => renderThumb(pg, `${pg.id}:${pg.rotation}`, frame)).catch(console.error);
+      thumbQueue = thumbQueue.then(() => renderThumb(pg, `${pg.id}:${pg.rotation}`, frame)).catch(logRenderError);
     }
   }
 }, { root: $('thumbs'), rootMargin: '300px' });

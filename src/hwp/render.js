@@ -38,8 +38,8 @@ function dash(style, w) {
 export async function renderPdf(layout, doc, fonts, env = {}) {
   const pdf = await PDFDocument.create();
   pdf.registerFontkit(fontkit);
-  pdf.setProducer('PDF 편집기 (HWP 변환)');
-  pdf.setCreator('PDF 편집기');
+  pdf.setProducer('PDF·한글 편집기 (HWP 변환)');
+  pdf.setCreator('PDF·한글 편집기');
 
   // Embed each font once, keeping only the glyphs that are used.
   const used = new Map();

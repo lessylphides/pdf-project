@@ -1,8 +1,8 @@
 {
   "id": "./",
-  "name": "PDF 편집기",
-  "short_name": "PDF 편집",
-  "description": "PDF·한글(HWP) 문서에 글자 입력, 서명·도장, 주석을 넣어 저장합니다. 파일은 기기 밖으로 나가지 않습니다.",
+  "name": "PDF·한글 편집기",
+  "short_name": "PDF·한글",
+  "description": "PDF·한글(HWP) 문서에 글자 입력, 서명·도장, 주석을 넣고, 한글 양식은 칸을 채워 한글 파일로도 저장합니다. 파일은 기기 밖으로 나가지 않습니다.",
   "lang": "ko",
   "start_url": "./",
   "scope": "./",
