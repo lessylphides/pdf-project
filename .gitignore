@@ -3,3 +3,4 @@ dist/
 public/vendor/
 test-results/
 .DS_Store
+tools/kordoc/node_modules/

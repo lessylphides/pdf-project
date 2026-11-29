@@ -216,6 +216,8 @@ button:disabled { cursor: default; opacity: 0.38; }
 .overlay .markup-guide { fill: rgb(40 86 216 / 0.18); stroke: rgb(40 86 216 / 0.7); stroke-width: 0.6; pointer-events: none; }
 .overlay .search-hit { fill: var(--search); pointer-events: none; mix-blend-mode: multiply; }
 .overlay .search-hit.current { fill: var(--search-current); stroke: #ff7a00; stroke-width: 1; }
+.overlay .hwp-cell { fill: rgb(40 86 216 / 0.05); stroke: rgb(40 86 216 / 0.55); stroke-width: 1; stroke-dasharray: 4 3; pointer-events: none; }
+.overlay .hwp-cell.filled { fill: rgb(22 163 74 / 0.10); stroke: rgb(22 163 74 / 0.8); stroke-dasharray: none; }
 .overlay .note-icon { filter: drop-shadow(0 1px 1px rgb(0 0 0 / 0.3)); }
 
 .text-editor {
@@ -553,6 +555,8 @@ button:disabled { cursor: default; opacity: 0.38; }
   font-size: 16px;
 }
 textarea.field { resize: vertical; line-height: 1.5; }
+.hwp-boxes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.hwp-boxes[hidden] { display: none; }
 .field-error { color: var(--danger); font-size: 14px; margin: 6px 0 0; }
 .inline { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; }
 .inline.check input { width: 20px; height: 20px; accent-color: var(--accent); }

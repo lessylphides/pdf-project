@@ -2,7 +2,7 @@
 import { HwpError } from './reader.js';
 import { parseHwp } from './parse.js';
 import { FontSet } from './fonts.js';
-import { fontKeysFor, layoutHwp } from './layout.js';
+import { cellText, fontKeysFor, layoutHwp } from './layout.js';
 import { renderPdf } from './render.js';
 
 export { HwpError };
@@ -41,5 +41,28 @@ export async function convertHwpToPdf(bytes, env) {
     rasterize: env.rasterize,
     onProgress: (done, total) => env.onProgress?.('render', done, total),
   });
-  return { pdf, pages: layout.pages.length, warnings: layout.warnings.map((w) => WARNINGS[w] || w), doc };
+  return { pdf, pages: layout.pages.length, warnings: layout.warnings.map((w) => WARNINGS[w] || w), doc, cells: layout.pages.map((p) => p.cells || []), tables: tableList(doc) };
+}
+
+/** Every table in document order: size and cell texts, to line up with other readers. */
+function tableList(doc) {
+  const out = [];
+  const visit = (paras) => {
+    for (const p of paras || []) {
+      for (const c of p.controls) {
+        const k = c.ctrl;
+        if (!k) continue;
+        if (k.cells) {
+          out[k.tableIndex] = { rows: k.rows, cols: k.cols, cells: k.cells.map((cell) => ({ row: cell.row, col: cell.col, text: cellText(cell) })) };
+          for (const cell of k.cells) visit(cell.paragraphs);
+        } else {
+          visit(k.paragraphs);
+          const shapes = (s) => { if (!s) return; visit(s.text?.paragraphs); (s.children || []).forEach(shapes); };
+          shapes(k.shape);
+        }
+      }
+    }
+  };
+  for (const s of doc.sections) visit(s.paragraphs);
+  return out;
 }

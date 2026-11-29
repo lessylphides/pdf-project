@@ -1,0 +1,11 @@
+{
+  "name": "kordoc-browser-build",
+  "private": true,
+  "description": "Pinned kordoc release bundled for the browser by build.mjs. The weekly kordoc-update workflow bumps this version.",
+  "type": "module",
+  "dependencies": {
+    "buffer": "6.0.3",
+    "fflate": "0.8.3",
+    "kordoc": "4.25.33"
+  }
+}

@@ -57,6 +57,10 @@ const state = {
   sensitive: false, // opened with a password: not autosaved
   formDirty: false,
   formTouched: new Set(), // ids of form fields (in the first file) the user changed
+  // Opened from a Hangul (.hwp) file: the original file and the table cells
+  // typed into, which can also be saved back into a Hangul file.
+  // { original, name, tables, cells (per page of source 0), values: Map, dirty, form }
+  hwp: null,
   pencilOnly: readPref('pencilOnly', false),
 };
 
@@ -75,7 +79,7 @@ const toolDefaults = {
 toolDefaults.edittext = toolDefaults.text;
 
 const DRAG_TOOLS = new Set(['ink', 'rect', 'ellipse', 'line', 'whiteout', 'highlight', 'underline']);
-const TAP_TOOLS = new Set(['text', 'edittext', 'note']);
+const TAP_TOOLS = new Set(['text', 'edittext', 'note', 'hwpcell']);
 
 const TOOL_HINTS = {
   text: '글자를 넣을 곳을 누르세요.',
@@ -88,6 +92,7 @@ const TOOL_HINTS = {
   highlight: '강조할 글자 위를 끌어서 지나가세요.',
   underline: '밑줄을 그을 글자 위를 끌어서 지나가세요.',
   note: '메모를 붙일 곳을 누르세요.',
+  hwpcell: '채울 표 칸을 누르세요. 칸에 쓴 내용은 한글(HWP) 파일로도 저장됩니다.',
 };
 
 // Non-serialized per-page caches.
@@ -157,7 +162,7 @@ function restore(delta) {
   clearSearchResults();
 }
 
-const isDirty = () => history.index !== history.saved || state.formDirty;
+const isDirty = () => history.index !== history.saved || state.formDirty || !!state.hwp?.dirty;
 
 // ---------------------------------------------------------------------------
 // Opening files
@@ -186,7 +191,11 @@ async function readPdfFile(file) {
   let bytes = new Uint8Array(await file.arrayBuffer());
   if (isHwpName(file.name) || hwpSignature(bytes)) {
     const out = await convertHwpFile(file, bytes);
-    return { bytes: out.pdf, encrypted: false, converted: true, warnings: out.warnings, name: (file.name || '문서.hwp').replace(/\.hwp$/i, '') + '.pdf' };
+    const hwpName = /\.hwp$/i.test(file.name || '') ? file.name : `${file.name || '문서'}.hwp`;
+    return {
+      bytes: out.pdf, encrypted: false, converted: true, warnings: out.warnings, name: hwpName.replace(/\.hwp$/i, '') + '.pdf',
+      hwp: { original: bytes, name: hwpName, tables: out.tables, cells: out.cells },
+    };
   }
   if (!looksEncrypted(bytes)) return { bytes, encrypted: false };
   // Files that only restrict printing/editing open with an empty password.
@@ -287,6 +296,7 @@ function resetDocument() {
   state.formDirty = false;
   state.formTouched = new Set();
   state.sensitive = false;
+  state.hwp = null;
 }
 
 async function openFile(file) {
@@ -300,6 +310,7 @@ async function openFile(file) {
       state.fileName = read.name || file.name || 'document.pdf';
       state.sensitive = !!read.hadPassword;
       state.pages = await loadSource(read.bytes, state.fileName);
+      if (read.hwp) state.hwp = { ...read.hwp, values: new Map(), dirty: false, form: null };
       resetHistory();
       afterOpen();
     });
@@ -309,6 +320,7 @@ async function openFile(file) {
     if (state.sensitive) await store.clearSession().catch(() => {});
     else {
       store.saveSources(state.sources).catch((err) => console.warn('autosave', err));
+      store.saveHwp(state.hwp && { original: state.hwp.original, name: state.hwp.name }).catch((err) => console.warn('autosave', err));
       scheduleAutosave(0);
     }
   } catch (err) {
@@ -321,9 +333,264 @@ function hwpNotice(read) {
   showSheet({
     title: '한글 문서를 PDF로 변환했습니다',
     content: h('p', { class: 'dialog-text' },
-      `한글 프로그램 없이 이 기기에서 변환했습니다. 원본 글꼴 대신 나눔명조·나눔고딕을 사용해서 글자 모양과 줄 안의 간격이 원본과 조금 다를 수 있습니다. 쪽 나눔과 줄 위치는 원본을 따릅니다.${extra}\n\n이제 PDF처럼 글자 입력, 서명·도장, 주석을 넣고 PDF로 저장할 수 있습니다.`),
+      `한글 프로그램 없이 이 기기에서 변환했습니다. 원본 글꼴 대신 나눔명조·나눔고딕을 사용해서 글자 모양과 줄 안의 간격이 원본과 조금 다를 수 있습니다. 쪽 나눔과 줄 위치는 원본을 따릅니다.${extra}\n\n이제 PDF처럼 글자 입력, 서명·도장, 주석을 넣고 PDF로 저장할 수 있습니다.${read.hwp ? '\n\n양식이라면 [편집 → 한글 칸]으로 표 칸을 채우고 한글(HWP) 파일로도 저장할 수 있습니다.' : ''}`),
     actions: [{ label: '확인', primary: true }],
   });
+}
+
+// ---------------------------------------------------------------------------
+// Hangul forms: typing into the table cells of an opened .hwp file, which is
+// written back into the original Hangul file (src/hwp/form.js) and shown by
+// converting that file again.
+// ---------------------------------------------------------------------------
+
+const HWP_SRC = 0; // the opened Hangul file is always the first source
+const hwpSaveName = () => `${state.hwp.name.replace(/\.hwp$/i, '')}_작성.hwp`;
+const hwpKey = (c) => `${c.table}:${c.row}:${c.col}`;
+
+/** The innermost table cell under a point of a page of the Hangul file. */
+function hwpCellAt(pg, p) {
+  if (!state.hwp || pg.src !== HWP_SRC) return null;
+  let best = null;
+  for (const c of state.hwp.cells[pg.index] || []) {
+    if (p.x >= c.x && p.x <= c.x + c.w && p.y >= c.y && p.y <= c.y + c.h && (!best || c.w * c.h < best.w * best.h)) best = c;
+  }
+  return best;
+}
+
+function drawHwpCells(root, pg) {
+  if (!state.hwp || pg.src !== HWP_SRC) return;
+  for (const c of state.hwp.cells[pg.index] || []) {
+    if (!c.editable) continue;
+    const filled = state.hwp.values.has(hwpKey(c));
+    svg('rect', { class: `hwp-cell${filled ? ' filled' : ''}`, x: c.x + 1, y: c.y + 1, width: Math.max(0, c.w - 2), height: Math.max(0, c.h - 2), 'vector-effect': 'non-scaling-stroke' }, root);
+  }
+}
+
+async function ensureHwpForm() {
+  const hw = state.hwp;
+  if (!hw.form) {
+    const { HwpForm } = await import('./hwp/form.js');
+    hw.form = await withBusy('한글 양식 도구를 불러오는 중…', () => HwpForm.open(hw.original, hw.tables));
+  }
+  return hw.form;
+}
+
+/** What the cell is for: the nearest text to its left, or above it. */
+function hwpLabelFor(c) {
+  const t = state.hwp.tables[c.table];
+  if (!t) return '';
+  const clean = (s) => s.replace(/\s+/g, ' ').trim();
+  const left = t.cells.filter((x) => x.row === c.row && x.col < c.col && clean(x.text)).sort((a, b) => b.col - a.col)[0];
+  if (left) return clean(left.text);
+  const up = t.cells.filter((x) => x.col === c.col && x.row < c.row && clean(x.text)).sort((a, b) => b.row - a.row)[0];
+  return up ? clean(up.text) : '';
+}
+
+const BOX_OFF = '□', BOX_ON = '☑';
+
+async function editHwpCell(pg, p) {
+  const cell = hwpCellAt(pg, p);
+  if (!cell) return toast('표 칸을 누르세요. 한글 파일에는 표 칸의 내용만 쓸 수 있습니다.');
+  let form;
+  try {
+    form = await ensureHwpForm();
+  } catch (err) {
+    return showError('한글 양식 도구를 불러오지 못했습니다', err);
+  }
+  if (!cell.editable || !form.canEdit(cell.table, cell.row, cell.col)) {
+    return alertDialog('이 칸에는 그림·표·글상자 같은 개체가 들어 있거나 구조를 확인할 수 없어서 한글 파일에 쓸 수 없습니다. PDF에만 넣으려면 [텍스트] 도구를 쓰세요.', '쓸 수 없는 칸');
+  }
+  const key = hwpKey(cell);
+  const original = form.originalText(cell.table, cell.row, cell.col);
+  const current = state.hwp.values.get(key)?.text ?? original;
+  const label = hwpLabelFor(cell);
+  const input = h('textarea', { class: 'field hwp-input', rows: Math.min(6, Math.max(2, current.split('\n').length + 1)), autocomplete: 'off' });
+  input.value = current;
+  // Check boxes in the cell (□ 항목) can be ticked with a tap.
+  const boxes = h('div', { class: 'hwp-boxes' });
+  const renderBoxes = () => {
+    const parts = [];
+    const re = /([□☑■☐])\s*([^□☑■☐\n]*)/g;
+    let m;
+    while ((m = re.exec(input.value))) parts.push({ at: m.index, on: m[1] !== BOX_OFF && m[1] !== '☐', label: m[2].trim() || '(빈 칸)' });
+    boxes.replaceChildren(...parts.map((b) => h('button', {
+      type: 'button', class: `chip${b.on ? ' active' : ''}`, 'aria-pressed': String(b.on),
+      onclick: () => {
+        const v = input.value;
+        input.value = v.slice(0, b.at) + (b.on ? BOX_OFF : BOX_ON) + v.slice(b.at + 1);
+        renderBoxes();
+      },
+    }, `${b.on ? BOX_ON : BOX_OFF} ${b.label}`)));
+    boxes.hidden = !parts.length;
+  };
+  renderBoxes();
+  input.addEventListener('input', renderBoxes);
+  const v = await showSheet({
+    title: label ? `한글 칸: ${label.slice(0, 30)}` : '한글 칸 채우기',
+    content: h('div', { class: 'prompt-form' },
+      input, boxes,
+      h('p', { class: 'muted small' }, '원본 한글 파일의 서식(글꼴·크기·정렬)으로 들어갑니다. □ 항목은 눌러서 ☑로 표시할 수 있습니다.')),
+    actions: [
+      { label: '취소', value: null },
+      ...(state.hwp.values.has(key) ? [{ label: '원래대로', value: 'reset' }] : []),
+      { label: '확인', primary: true, value: 'ok' },
+    ],
+    onOpen: () => setTimeout(() => input.focus(), 50),
+  });
+  if (!v) return;
+  const prev = state.hwp.values.get(key);
+  const text = input.value.replace(/\r/g, '');
+  if (v === 'reset' || text === original) state.hwp.values.delete(key);
+  else state.hwp.values.set(key, { table: cell.table, row: cell.row, col: cell.col, text });
+  if (prev?.text === state.hwp.values.get(key)?.text) return;
+  const ok = await refreshHwp([key]);
+  if (!ok) {
+    if (prev) state.hwp.values.set(key, prev);
+    else state.hwp.values.delete(key);
+  }
+}
+
+/**
+ * Writes the cell values into the Hangul file and shows the result.
+ * Returns false (and changes nothing) when kordoc could not write them.
+ */
+async function refreshHwp(changed = []) {
+  const hw = state.hwp;
+  try {
+    const form = await ensureHwpForm();
+    await withBusy('한글 파일에 쓰는 중…', async () => {
+      const { bytes, failed } = await form.build(hw.values);
+      if (failed.length) {
+        const err = new Error(changed.some((k) => failed.includes(k))
+          ? '이 칸은 한글 파일 구조상 내용을 바꿀 수 없습니다 (탭·필드 같은 조판 부호가 있는 칸 등). PDF에만 넣으려면 [텍스트] 도구를 쓰세요.'
+          : '일부 칸을 한글 파일에 쓰지 못했습니다.');
+        err.userFacing = true;
+        throw err;
+      }
+      const { convertHwp } = await import('./hwp/browser.js');
+      setBusyText('미리보기를 만드는 중…');
+      const out = await convertHwp(bytes, () => {});
+      await replaceSource(HWP_SRC, out.pdf);
+      hw.cells = out.cells;
+      hw.tables = out.tables;
+      hw.dirty = true;
+    });
+  } catch (err) {
+    if (err.userFacing) await alertDialog(err.message, '쓸 수 없는 칸');
+    else showError('한글 칸을 채우지 못했습니다', err);
+    return false;
+  }
+  for (const pg of state.pages) if (pg.src === HWP_SRC) renderOverlay(pg);
+  updateButtons();
+  scheduleAutosave(0);
+  if (!state.sensitive) store.saveSources(state.sources).catch((e) => console.warn('autosave', e));
+  return true;
+}
+
+/** Swaps a source document for a new version with the same pages (a re-converted Hangul file). */
+async function replaceSource(src, bytes) {
+  const old = state.sources[src];
+  const task = getDocument({ ...PDFJS_OPTIONS, data: bytes.slice() });
+  const doc = await task.promise;
+  state.sources[src] = { ...old, doc, task, bytes };
+  for (const k of [...pdfPageCache.keys()]) if (k.startsWith(`${src}:`)) pdfPageCache.delete(k);
+  for (const k of [...textItemCache.keys()]) if (k.startsWith(`${src}:`)) textItemCache.delete(k);
+  fieldInfoCache.delete(src);
+  // A longer text can push the last lines onto a new page; pages beyond the
+  // new end keep showing nothing rather than another page's content.
+  const extra = [];
+  const have = new Set(state.pages.filter((p) => p.src === src).map((p) => p.index));
+  for (let i = 0; i < doc.numPages; i++) {
+    if (have.has(i)) continue;
+    const page = await doc.getPage(i + 1);
+    const view = [...page.view];
+    extra.push({ id: newId(), src, index: i, rotation: 0, width: view[2] - view[0], height: view[3] - view[1], view, annotations: [] });
+  }
+  for (const pg of state.pages) {
+    if (pg.src !== src) continue;
+    for (const key of [...thumbCache.keys()]) if (key.startsWith(`${pg.id}:`)) thumbCache.delete(key);
+    const entry = pageEls.get(pg.id);
+    if (entry) {
+      entry.task?.cancel();
+      entry.task = null;
+      entry.renderedScale = 0;
+      entry.annDiv?.remove();
+      entry.annDiv = null;
+      if (pg.index < doc.numPages && isNearViewport(entry.outer)) renderCanvas(pg);
+      else if (pg.index >= doc.numPages) releaseCanvas(pg);
+    }
+  }
+  if (extra.length) {
+    const lastAt = state.pages.reduce((at, p, i) => (p.src === src ? i : at), -1);
+    state.pages.splice(lastAt + 1, 0, ...extra);
+    commit();
+    toast(`내용이 늘어나 ${extra.length}쪽이 추가되었습니다.`);
+  }
+  rebuild();
+  // Thumbnails or a print may still be drawing from the old version.
+  setTimeout(() => old.task.destroy(), 15_000);
+}
+
+async function saveHwp() {
+  const hw = state.hwp;
+  if (!hw) return;
+  let bytes = hw.original;
+  try {
+    if (hw.values.size) {
+      const form = await ensureHwpForm();
+      const built = await withBusy('한글 파일을 만드는 중…', () => form.build(hw.values));
+      if (built.failed.length) throw new Error('일부 칸을 한글 파일에 쓰지 못했습니다.');
+      bytes = built.bytes;
+    }
+  } catch (err) {
+    return showError('한글 파일을 만들지 못했습니다', err);
+  }
+  const name = hwpSaveName();
+  const file = new File([bytes], name, { type: 'application/x-hwp' });
+  let shared = false;
+  try {
+    if (navigator.canShare?.({ files: [file] })) {
+      await navigator.share({ files: [file], title: name });
+      shared = true;
+    }
+  } catch (err) {
+    if (err?.name === 'AbortError') return;
+    // fall back to a download (the share needs a fresh tap after a long build)
+  }
+  if (!shared) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file);
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30_000);
+  }
+  hw.dirty = false;
+  updateButtons();
+  scheduleAutosave();
+  toast(`한글 파일로 저장했습니다: ${name} (${formatSize(bytes.length)})${hw.values.size ? '' : ' · 채운 칸이 없어 원본과 같습니다'}`, { duration: 5000 });
+}
+
+/** Restores an autosaved Hangul form: the original file and the typed values. */
+async function restoreHwp(saved, sessionState) {
+  const { convertHwp } = await import('./hwp/browser.js');
+  const out = await convertHwp(saved.original, () => {});
+  state.hwp = { original: saved.original, name: saved.name, tables: out.tables, cells: out.cells, values: new Map(), dirty: !!sessionState.hwpDirty, form: null };
+  for (const v of sessionState.hwpValues || []) state.hwp.values.set(hwpKey(v), v);
+  if (state.hwp.values.size) {
+    // The autosaved PDF already shows the values; the cell positions come from it.
+    try {
+      const form = await ensureHwpForm();
+      const { bytes } = await form.build(state.hwp.values);
+      const again = await convertHwp(bytes, () => {});
+      state.hwp.cells = again.cells;
+      state.hwp.tables = again.tables;
+    } catch (err) {
+      console.warn('hwp restore', err);
+    }
+  }
 }
 
 function afterOpen() {
@@ -383,6 +650,8 @@ function scheduleAutosave(delay = 800) {
       images: [...state.images].map(([id, { bytes, mime }]) => [id, { bytes, mime }]),
       formValues: structuredCloneSafe(formValues),
       formTouched: [...state.formTouched],
+      hwpValues: state.hwp ? [...state.hwp.values.values()] : null,
+      hwpDirty: !!state.hwp?.dirty,
       dirty: isDirty(),
     }).catch((err) => console.warn('autosave', err));
   }, delay);
@@ -430,6 +699,7 @@ async function restoreSession(session) {
         for (const [id, value] of Object.entries(values)) storage.setValue(id, value);
       });
       state.pages = session.state.pages;
+      if (session.hwp && session.state.hwpValues) await restoreHwp(session.hwp, session.state);
       state.formTouched = new Set(session.state.formTouched || []);
       state.formDirty = state.formTouched.size > 0;
       resetHistory();
@@ -675,6 +945,7 @@ function renderOverlay(pg) {
     drawAnnotation(root, a, s);
   }
   drawSearchHits(root, pg);
+  if (state.tool === 'hwpcell') drawHwpCells(root, pg);
   if (drag?.preview && drag.pg === pg) {
     for (const q of drag.preview) svg('rect', { class: 'markup-guide', x: q.x, y: q.y, width: q.w, height: q.h }, root);
   }
@@ -1114,6 +1385,8 @@ function handleTap(pg, p) {
     editExistingText(pg, p);
   } else if (tool === 'note') {
     addNote(pg, p);
+  } else if (tool === 'hwpcell') {
+    editHwpCell(pg, p);
   }
 }
 
@@ -2001,6 +2274,7 @@ const ensurePdfExt = (n) => (/\.pdf$/i.test(n) ? n : `${n}.pdf`);
 function markSaved() {
   history.saved = history.index;
   state.formDirty = false;
+  if (state.hwp) state.hwp.dirty = false;
   updateButtons();
   scheduleAutosave();
 }
@@ -2114,7 +2388,10 @@ async function saveMenu() {
     share ? item('print', '공유 · 인쇄', '프린트, "파일"에 저장, 카카오톡·메일로 보내기', 'share') : null,
     item('download', '편집한 PDF 다운로드', `${defaultName()}`, 'download'),
     item('saveAs', '다른 이름으로 저장', '파일 이름을 정해서 저장', 'saveas'),
-    h('p', { class: 'muted small menu-note' }, '원본 파일은 바뀌지 않습니다. 편집한 내용은 새 PDF 파일로 저장됩니다.'),
+    state.hwp ? item('edit', '한글 파일(HWP)로 저장', `${hwpSaveName()} · 표 칸에 쓴 내용만 들어갑니다`, 'hwp') : null,
+    h('p', { class: 'muted small menu-note' }, state.hwp
+      ? '원본 파일은 바뀌지 않습니다. PDF에는 모든 편집이, 한글 파일에는 [한글 칸]으로 채운 내용만 들어갑니다 (글자 입력·서명·주석·페이지 편집은 PDF에만).'
+      : '원본 파일은 바뀌지 않습니다. 편집한 내용은 새 PDF 파일로 저장됩니다.'),
   );
   const v = await showSheet({
     title: '저장 · 공유',
@@ -2124,6 +2401,7 @@ async function saveMenu() {
   if (v === 'share') sharePdf();
   else if (v === 'download') downloadPdf();
   else if (v === 'saveas') saveAs();
+  else if (v === 'hwp') saveHwp();
 }
 
 // ---------------------------------------------------------------------------
@@ -2184,7 +2462,7 @@ function showAbout() {
         h('li', {}, '다른 PDF에서 추가한 페이지의 입력 칸은 입력할 수 없습니다(보이기만 합니다).'),
         h('li', {}, '전자서명(인증서)이 들어 있던 PDF는 편집하면 그 인증이 더 이상 유효하지 않습니다.'),
         h('li', {}, '비밀번호로 열었던 PDF를 저장하면 비밀번호가 없는 파일이 됩니다.'),
-        h('li', {}, '한글(HWP) 문서는 이 기기에서 PDF로 변환해 엽니다. 원본 글꼴 대신 나눔명조·나눔고딕을 쓰므로 글자 모양과 줄 안 간격이 조금 다를 수 있습니다. 결과는 PDF로 저장되며, 한글 파일로 다시 저장하는 기능은 없습니다. 개방형 문서(HWPX)와 암호·배포용 문서는 열 수 없습니다.'),
+        h('li', {}, '한글(HWP) 문서는 이 기기에서 PDF로 변환해 엽니다. 원본 글꼴 대신 나눔명조·나눔고딕을 쓰므로 글자 모양과 줄 안 간격이 조금 다를 수 있습니다. 결과는 PDF로 저장됩니다. 양식의 표 칸은 [편집 → 한글 칸]으로 채워 한글(HWP) 파일로도 저장할 수 있습니다 (오픈소스 kordoc, MIT 라이선스로 원본 서식을 그대로 둔 채 칸의 글자만 바꿉니다). 개방형 문서(HWPX)와 암호·배포용 문서는 열 수 없습니다.'),
       ),
       h('p', { class: 'muted small' }, 'PDF.js · pdf-lib · qpdf · Tesseract.js · 나눔고딕/나눔명조(SIL OFL)를 사용합니다.'),
       h('p', { class: 'muted small' }, '본 제품은 한글과컴퓨터의 한/글 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다.'),
@@ -2209,6 +2487,7 @@ const TOOL_ITEMS = {
   highlight: { icon: 'highlight', label: '형광펜' },
   underline: { icon: 'underline', label: '밑줄' },
   note: { icon: 'note', label: '메모' },
+  hwpcell: { icon: 'edit', label: '한글 칸' },
 };
 
 function toolButton(tool) {
@@ -2240,6 +2519,7 @@ function renderToolbar() {
       );
       break;
     case 'edit':
+      if (state.hwp) items.push(toolButton('hwpcell'));
       items.push(
         toolButton('text'), toolButton('edittext'),
         actionButton('image', '이미지', () => $('file-image').click(), { disabled: !has }),
@@ -2292,7 +2572,7 @@ async function photoStampMenu() {
 }
 
 const TAB_TOOLS = {
-  edit: ['text', 'edittext', 'ink', 'rect', 'ellipse', 'line', 'whiteout'],
+  edit: ['hwpcell', 'text', 'edittext', 'ink', 'rect', 'ellipse', 'line', 'whiteout'],
   comment: ['highlight', 'underline', 'note'],
 };
 
@@ -2307,7 +2587,9 @@ function setTab(tab) {
 function setTool(tool) {
   closeEditor();
   cancelDrag();
+  const hwpOverlay = state.tool === 'hwpcell' || tool === 'hwpcell';
   state.tool = tool;
+  if (hwpOverlay) for (const pg of state.pages) renderOverlay(pg); // show or hide the fillable cells
   $('viewer').dataset.tool = tool;
   $('viewer').dataset.toolKind = DRAG_TOOLS.has(tool) ? 'drag' : TAP_TOOLS.has(tool) ? 'tap' : 'select';
   if (tool !== 'select') select(null, null);

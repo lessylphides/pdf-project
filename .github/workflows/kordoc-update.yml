@@ -1,0 +1,99 @@
+# Weekly check for a new kordoc release (the library behind filling Hangul
+# forms and saving them as .hwp). When there is one, this pins it, rebuilds
+# the browser bundle, runs the self-check and the full end-to-end test, and
+# opens a pull request with the release list and the results. Nothing reaches
+# the app until a person reviews and merges that pull request.
+#
+# One-time setup: Settings → Actions → General → Workflow permissions →
+# "Allow GitHub Actions to create and approve pull requests".
+name: kordoc 업데이트 확인
+
+on:
+  schedule:
+    - cron: '17 0 * * 1' # Mondays 09:17 KST
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: kordoc-update
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: 새 버전 확인
+        id: check
+        run: node tools/kordoc/check.mjs >> "$GITHUB_OUTPUT"
+
+      - name: 지금 버전 번들 크기 기록
+        if: steps.check.outputs.updated == 'true'
+        run: node scripts/copy-assets.mjs && KORDOC_REPORT="$RUNNER_TEMP/before.json" node tools/kordoc/build.mjs
+
+      - name: 새 버전으로 고정
+        if: steps.check.outputs.updated == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node tools/kordoc/check.mjs --bump --summary "$RUNNER_TEMP/summary.md"
+
+      - name: 빌드
+        id: build
+        if: steps.check.outputs.updated == 'true'
+        continue-on-error: true
+        run: |
+          KORDOC_REPORT="$RUNNER_TEMP/after.json" npm run build 2>&1 | tee "$RUNNER_TEMP/build.log"
+          test "${PIPESTATUS[0]}" -eq 0
+
+      - name: kordoc 자체 점검
+        id: selftest
+        if: steps.check.outputs.updated == 'true' && steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          node tools/kordoc/selftest.mjs 2>&1 | tee "$RUNNER_TEMP/selftest.log"
+          test "${PIPESTATUS[0]}" -eq 0
+
+      - name: e2e 테스트
+        id: e2e
+        if: steps.check.outputs.updated == 'true' && steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          npm install --no-save playwright@1.63.0
+          npx playwright install --with-deps chromium
+          node tests/run.mjs 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+          test "${PIPESTATUS[0]}" -eq 0
+
+      - name: 결과 정리
+        if: steps.check.outputs.updated == 'true'
+        run: |
+          st() { case "$1" in success) echo ok;; skipped|'') echo skipped;; *) echo fail;; esac; }
+          if [ "${{ steps.build.outcome }}" != success ]; then cp "$RUNNER_TEMP/build.log" "$RUNNER_TEMP/selftest.log"; fi
+          node tools/kordoc/report.mjs "$RUNNER_TEMP/summary.md" "$RUNNER_TEMP/before.json" "$RUNNER_TEMP/after.json" \
+            "$RUNNER_TEMP/selftest.log" "$RUNNER_TEMP/e2e.log" \
+            build=$(st "${{ steps.build.outcome }}") selftest=$(st "${{ steps.selftest.outcome }}") e2e=$(st "${{ steps.e2e.outcome }}")
+          ok=true
+          for s in "${{ steps.build.outcome }}" "${{ steps.selftest.outcome }}" "${{ steps.e2e.outcome }}"; do [ "$s" = success ] || ok=false; done
+          echo "ok=$ok" >> "$GITHUB_ENV"
+
+      - name: 풀 리퀘스트 만들기
+        if: steps.check.outputs.updated == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: kordoc-update
+          delete-branch: true
+          add-paths: |
+            tools/kordoc/package.json
+            tools/kordoc/package-lock.json
+          commit-message: Update kordoc to ${{ steps.check.outputs.to }}
+          title: ${{ env.ok == 'true' && format('kordoc {0} 업데이트 (검사 통과)', steps.check.outputs.to) || format('[검사 실패] kordoc {0} 업데이트 — 병합 전 수정 필요', steps.check.outputs.to) }}
+          body-path: ${{ runner.temp }}/summary.md
+          draft: ${{ env.ok != 'true' }}

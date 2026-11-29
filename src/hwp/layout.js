@@ -47,6 +47,8 @@ export function layoutHwp(doc, fonts) {
     doc, fonts, pages: [], warnings: new Set(),
     pageNo: 0, header: [null, null, null], footer: [null, null, null], pageNumberCtrl: null,
   };
+  forEachParagraphList(doc, (list, body) => refreshStaleLines(list, ctx, body));
+  numberTables(doc);
   doc.sections.forEach((section, i) => layoutSection(section, i, ctx));
   for (const page of ctx.pages) finishPage(page, ctx);
   return { pages: ctx.pages, warnings: [...ctx.warnings] };
@@ -522,6 +524,137 @@ function lineStyle(shape) {
   return [1, 2, 3, 4, 5, 6, 7, 8][shape] ?? 1;
 }
 
+/**
+ * Numbers tables in document order (a table before the tables inside its
+ * cells), the order form tools use to address a cell: table, row, column.
+ */
+function numberTables(doc) {
+  let n = 0;
+  const visit = (paras) => {
+    for (const p of paras || []) {
+      for (const c of p.controls) {
+        const k = c.ctrl;
+        if (!k) continue;
+        if (k.cells) {
+          k.tableIndex = n++;
+          for (const cell of k.cells) visit(cell.paragraphs);
+        } else {
+          visit(k.paragraphs);
+          const shapes = (s) => { if (!s) return; visit(s.text?.paragraphs); (s.children || []).forEach(shapes); };
+          shapes(k.shape);
+        }
+      }
+    }
+  };
+  for (const s of doc.sections) visit(s.paragraphs);
+}
+
+/** Plain text of a table cell, paragraphs separated by line breaks. */
+export function cellText(cell) {
+  return cell.paragraphs.map((p) => p.text.filter((t) => t.code == null || t.code === 9).map((t) => (t.code === 9 ? '\t' : t.ch)).join('')).join('\n');
+}
+
+/** Calls fn(list, isBody) for every paragraph list in the document. */
+function forEachParagraphList(doc, fn) {
+  const visit = (paras, body) => {
+    if (!paras?.length) return;
+    fn(paras, body);
+    for (const p of paras) {
+      for (const c of p.controls) {
+        const k = c.ctrl;
+        if (!k) continue;
+        visit(k.paragraphs, false);
+        for (const cell of k.cells || []) visit(cell.paragraphs, false);
+        visit(k.caption?.paragraphs, false);
+        const shapes = (s) => { if (!s) return; visit(s.text?.paragraphs, false); (s.children || []).forEach(shapes); };
+        shapes(k.shape);
+      }
+    }
+  };
+  for (const s of doc.sections) visit(s.paragraphs, true);
+}
+
+/**
+ * Line breaks saved in the file are a cache. A tool that changes the text
+ * without re-laying it out (a form filled outside Hangul) leaves lines that
+ * cannot hold their text; those paragraphs are broken again here, keeping
+ * the saved line's position and metrics, and the paragraphs after them in
+ * the same list move down by the added height.
+ */
+function refreshStaleLines(list, ctx, body) {
+  let shift = 0;
+  let prevY = -Infinity;
+  for (const para of list) {
+    const segs = para.lineSegs;
+    if (!segs.length) continue;
+    if (body && segs[0].y < prevY - 1) shift = 0; // a new page starts: later pages are unaffected
+    if (shift) for (const s of segs) s.y += shift;
+    prevY = segs[segs.length - 1].y;
+    if (para.controls.length || !isStale(para, ctx)) continue;
+    const before = lineBottom(segs);
+    rebreak(para, ctx);
+    shift += lineBottom(para.lineSegs) - before;
+    prevY = para.lineSegs[para.lineSegs.length - 1].y;
+  }
+}
+
+function lineBottom(segs) {
+  const s = segs[segs.length - 1];
+  return s.y + s.height + s.spacing;
+}
+
+function indentFor(ps, i) {
+  const indent = ps ? ps.indent : 0;
+  return (i === 0 && indent > 0) || (i > 0 && indent < 0) ? Math.abs(indent) / 2 : 0; // HWPUNIT
+}
+
+function charWidthHwp(para, t, ctx) {
+  const cs = ctx.doc.charShapes[charShapeAt(para, t.pos)] || ctx.doc.charShapes[0];
+  const m = measure(t.code === 9 ? ' ' : t.ch || ' ', cs, ctx);
+  return (t.code === 9 ? 4 * m.width : m.width) * 100;
+}
+
+function isStale(para, ctx) {
+  const ps = ctx.doc.paraShapes[para.paraShapeId] || ctx.doc.paraShapes[0];
+  const segs = para.lineSegs;
+  for (let i = 0; i < segs.length; i++) {
+    const start = segs[i].pos, end = i + 1 < segs.length ? segs[i + 1].pos : Infinity;
+    const chars = para.text.filter((t) => t.pos >= start && t.pos < end && t.code !== 13 && t.code !== 10);
+    while (chars.length && chars[chars.length - 1].ch === ' ') chars.pop();
+    if (chars.length < 2) continue;
+    let w = 0;
+    for (const t of chars) w += charWidthHwp(para, t, ctx);
+    // Well beyond what justification or condensed spaces could absorb.
+    if (w > (segs[i].width - indentFor(ps, i)) * 1.25 + 200) return true;
+  }
+  return false;
+}
+
+function rebreak(para, ctx) {
+  const ps = ctx.doc.paraShapes[para.paraShapeId] || ctx.doc.paraShapes[0];
+  const tpl = para.lineSegs[0];
+  const step = tpl.height + tpl.spacing;
+  const starts = [0];
+  let w = 0, lastSpace = -1;
+  for (const t of para.text) {
+    if (t.code === 13) continue;
+    const avail = tpl.width - indentFor(ps, starts.length - 1);
+    if (t.code === 10) { starts.push(t.pos + 1); w = 0; lastSpace = -1; continue; }
+    const cw = charWidthHwp(para, t, ctx);
+    if (w + cw > avail && w > 0 && t.ch !== ' ') {
+      const at = lastSpace > starts[starts.length - 1] ? lastSpace : t.pos;
+      starts.push(at);
+      w = 0;
+      for (const u of para.text) if (u.pos >= at && u.pos <= t.pos && u.code !== 10 && u.code !== 13) w += charWidthHwp(para, u, ctx);
+      lastSpace = -1;
+      continue;
+    }
+    if (t.ch === ' ') lastSpace = t.pos + 1;
+    w += cw;
+  }
+  para.lineSegs = starts.map((pos, i) => ({ ...tpl, pos, y: tpl.y + i * step }));
+}
+
 /** Simple line breaking for paragraphs saved without layout information. */
 function synthesizeLineSegs(para, ctx, widthHwp, startY) {
   const { doc } = ctx;
@@ -688,6 +821,14 @@ function drawTablePart(t, part, colX, rowY, x, pad, ctx, layer) {
       box: { x: x + PT(x1), y: offY + PT(cy1), w: PT(x2 - x1), h: PT(cy2 - cy1) },
       bf: doc.borderFills[c.borderFillId - 1],
     });
+  }
+  // Where each cell is, for tapping a cell to fill it in.
+  if (t.tableIndex != null) {
+    const list = (part.page.cells ||= []);
+    for (const { c, box, starts } of boxes) {
+      if (!starts) continue;
+      list.push({ table: t.tableIndex, row: c.row, col: c.col, x: box.x, y: box.y, w: box.w, h: box.h, editable: c.paragraphs.every((p) => !p.controls.length) });
+    }
   }
   // Fills first, then contents, then borders on top.
   for (const { box, bf } of boxes) if (bf) drawFill(target.main, bf.fill, box, ctx);
