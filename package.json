@@ -1,7 +1,7 @@
 {
   "name": "pdf-editor",
   "version": "2.0.0",
-  "description": "스마트폰·태블릿 중심의 브라우저용 PDF 편집기 (글자 입력, 서명·도장, 주석, 입력 칸, OCR)",
+  "description": "스마트폰·태블릿 중심의 브라우저용 PDF·한글(HWP) 편집기 (글자 입력, 서명·도장, 주석, 입력 칸, 한글 양식 채우기, OCR)",
   "scripts": {
     "predev": "node scripts/copy-assets.mjs && node tools/kordoc/build.mjs",
     "dev": "vite",

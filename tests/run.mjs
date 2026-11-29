@@ -51,7 +51,7 @@ const ctx = await browser.newContext({ ...devices['iPhone 13'], acceptDownloads:
 const page = await ctx.newPage();
 const errors = [];
 page.on('pageerror', (e) => { errors.push(e.message); console.log(`    [pageerror] ${e.message}`); });
-page.on('console', (m) => { if (m.type() === 'error') { errors.push(m.text()); console.log(`    [console] ${m.text()}`); } });
+page.on('console', async (m) => { if (m.type() === 'error') { errors.push(m.text()); const loc = m.location(); let detail = ''; try { detail = JSON.stringify(await Promise.all(m.args().map((a) => a.evaluate((v) => (v && typeof v === 'object' ? { ctor: v.constructor?.name, name: v.name, message: v.message, keys: Object.keys(v), stack: v.stack } : String(v)))))); } catch {} console.log(`    [console] ${m.text()} @ ${loc.url}:${loc.lineNumber} ${detail}`); } });
 const cdp = await ctx.newCDPSession(page);
 const app = () => page.evaluate(() => {
   const { state } = window.__pdfEditor;
