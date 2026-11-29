@@ -107,19 +107,20 @@ function section() {
   });
   const body = '이 문서는 자동 테스트를 위해 만든 한글 파일입니다. 한글이 저장한 줄 배치 정보에 따라 두 줄로 나뉘며 양쪽 정렬로 표시됩니다.';
   const p1 = paragraph(0, { units: [body], segs: [{ pos: 0, y: 3200, h: 1100, w: W_BODY, sp: 660 }, { pos: 38, y: 4960, h: 1100, w: W_BODY }] });
-  // 2x2 table, inline ("treat as character"), 40000 x 4000 HWPUNIT.
+  // 3x2 table (the last value cell empty, for filling in), inline ("treat as character"), 40000 x 4000 HWPUNIT.
   const cellW = 20000, cellH = 2000;
   const cell = (row, col, text, level) => Buffer.concat([
     rec(72, level, new W().u16(1).u16(0).u32(1 << 5).u16(col).u16(row).u16(1).u16(1).u32(cellW).u32(cellH).i16(510).i16(510).i16(141).i16(141).u16(2).u32(cellW - 1020).buf()),
     paragraph(level, { units: [text], segs: [{ pos: 0, y: 0, h: 1100, w: cellW - 1020 }] }),
   ]);
   const table = (level) => Buffer.concat([
-    rec(71, level, new W().u32(chid('tbl ')).u32(1 | (2 << 3) | (3 << 8) | (1 << 21)).i32(0).i32(0).u32(cellW * 2).u32(cellH * 2).i32(0).i16(0).i16(0).i16(0).i16(0).u32(1).buf()),
-    rec(77, level + 1, new W().u32(2).u16(2).u16(2).i16(0).i16(510).i16(510).i16(141).i16(141).u16(2).u16(2).u16(1).buf()),
+    rec(71, level, new W().u32(chid('tbl ')).u32(1 | (2 << 3) | (3 << 8) | (1 << 21)).i32(0).i32(0).u32(cellW * 2).u32(cellH * 3).i32(0).i16(0).i16(0).i16(0).i16(0).u32(1).buf()),
+    rec(77, level + 1, new W().u32(2).u16(3).u16(2).i16(0).i16(510).i16(510).i16(141).i16(141).u16(2).u16(2).u16(2).u16(1).buf()),
     cell(0, 0, '신청인', level + 1), cell(0, 1, '홍길동', level + 1),
     cell(1, 0, '연락처', level + 1), cell(1, 1, '010-0000-0000', level + 1),
+    cell(2, 0, '주소', level + 1), cell(2, 1, '', level + 1),
   ]);
-  const p2 = paragraph(0, { units: [{ code: 11, id: 'tbl ' }], segs: [{ pos: 0, y: 7300, h: cellH * 2, w: W_BODY }], controls: [table] });
+  const p2 = paragraph(0, { units: [{ code: 11, id: 'tbl ' }], segs: [{ pos: 0, y: 7300, h: cellH * 3, w: W_BODY }], controls: [table] });
   return Buffer.concat([p0, p1, p2]);
 }
 

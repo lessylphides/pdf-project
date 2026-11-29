@@ -58,16 +58,22 @@ export async function saveSources(sources) {
   await kvSet('session-sources', sources.map((s) => ({ name: s.name, bytes: s.bytes })));
 }
 
+/** The original Hangul file of a form being filled in ({ original, name }), or null. */
+export async function saveHwp(hwp) {
+  if (hwp) await kvSet('session-hwp', hwp);
+  else await kvDelete('session-hwp');
+}
+
 export async function saveSessionState(data) {
   await kvSet('session-state', { ...data, savedAt: Date.now() });
 }
 
 export async function loadSession() {
-  const [state, sources] = await Promise.all([kvGet('session-state'), kvGet('session-sources')]);
+  const [state, sources, hwp] = await Promise.all([kvGet('session-state'), kvGet('session-sources'), kvGet('session-hwp')]);
   if (!state || !sources?.length) return null;
-  return { state, sources };
+  return { state, sources, hwp: hwp || null };
 }
 
 export async function clearSession() {
-  await Promise.all([kvDelete('session-state'), kvDelete('session-sources')]);
+  await Promise.all([kvDelete('session-state'), kvDelete('session-sources'), kvDelete('session-hwp')]);
 }

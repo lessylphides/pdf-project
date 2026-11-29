@@ -3,12 +3,13 @@
   "version": "2.0.0",
   "description": "스마트폰·태블릿 중심의 브라우저용 PDF 편집기 (글자 입력, 서명·도장, 주석, 입력 칸, OCR)",
   "scripts": {
-    "predev": "node scripts/copy-assets.mjs",
+    "predev": "node scripts/copy-assets.mjs && node tools/kordoc/build.mjs",
     "dev": "vite",
-    "prebuild": "node scripts/copy-assets.mjs",
+    "prebuild": "node scripts/copy-assets.mjs && node tools/kordoc/build.mjs",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node tests/run.mjs"
+    "test": "node tools/kordoc/selftest.mjs && node tests/run.mjs",
+    "kordoc:check": "node tools/kordoc/check.mjs"
   },
   "repository": {
     "type": "git",

@@ -380,6 +380,54 @@ try {
   const hwpText = (await pdfText(hwpPdf))[0].text.replace(/\s+/g, '');
   check(hwpText.includes('한글문서변환테스트') && hwpText.includes('홍길동') && hwpText.includes('추가한글자'), '저장 PDF에 원문·표·추가한 글자가 모두 실제 텍스트로 들어감');
 
+  step('한글 양식 칸 채우기 · 한글 파일로 저장');
+  await page.locator('[data-tool="hwpcell"]').click();
+  check(await page.locator('.overlay .hwp-cell').count() === 6, '채울 수 있는 표 칸 6개 표시');
+  await tap(await pagePoint(0, 385, 222)); // 주소 | (빈 칸)
+  await page.waitForSelector('.sheet-wrap.open textarea.hwp-input', { timeout: 60_000 });
+  await sheetOpen();
+  check((await page.locator('.sheet-wrap.open h2').textContent()).includes('주소'), '칸 이름(왼쪽 칸의 글자)을 보여 줌');
+  await page.locator('.sheet-wrap.open textarea.hwp-input').fill('서울시 중구 세종대로 1');
+  await shot('13-phone-hwp-cell');
+  await sheetButton('확인').click();
+  await waitIdle();
+  check(await page.locator('.overlay .hwp-cell.filled').count() === 1, '채운 칸 표시');
+  await page.locator('#btn-search').click();
+  await page.locator('#search-input').fill('세종대로');
+  check(await until(() => document.getElementById('search-count').textContent === '1 / 1'), '미리보기(다시 변환한 문서)에 채운 글자');
+  await page.locator('#search-close').click();
+  await shot('14-phone-hwp-filled');
+  await page.locator('#btn-share').click();
+  const hwpOut = await download(() => page.locator('.menu-item[data-value="hwp"]').click());
+  {
+    const { parseHwp } = await import('../src/hwp/parse.js');
+    const doc = parseHwp(hwpOut);
+    const texts = [];
+    const walk = (ps) => { for (const p of ps) { texts.push(p.text.map((t) => t.ch ?? '').join('')); for (const c of p.controls) for (const cell of c.ctrl?.cells || []) walk(cell.paragraphs); } };
+    doc.sections.forEach((sec) => walk(sec.paragraphs));
+    const all = texts.join('|');
+    check(hwpOut[0] === 0xd0 && all.includes('서울시 중구 세종대로 1') && all.includes('홍길동') && all.includes('한글 문서 변환 테스트'), '저장한 .hwp 파일에 채운 글자와 원래 내용이 모두 들어 있음');
+  }
+  const filledPdf = await saveViaMenu();
+  const filledText = (await pdfText(filledPdf))[0].text.replace(/\s+/g, '');
+  check(filledText.includes('서울시중구세종대로1') && filledText.includes('추가한글자'), 'PDF 저장에도 채운 칸과 추가한 글자가 함께 들어감');
+  await page.waitForTimeout(1200);
+  await page.reload();
+  await page.waitForSelector('#restore-card:not([hidden])');
+  await page.getByRole('button', { name: '이어서 하기' }).click();
+  await page.waitForSelector('.page-canvas');
+  await waitIdle();
+  await button('편집').click();
+  await page.locator('[data-tool="hwpcell"]').click();
+  check(await page.locator('.overlay .hwp-cell.filled').count() === 1, '이어서 하기: 채운 한글 칸 복원');
+  await page.locator('#btn-share').click();
+  {
+    const again = await download(() => page.locator('.menu-item[data-value="hwp"]').click());
+    const { parseHwp } = await import('../src/hwp/parse.js');
+    const t = JSON.stringify(parseHwp(again).sections.map((sec) => sec.paragraphs.map((p) => p.controls.map((c) => (c.ctrl?.cells || []).map((cell) => cell.paragraphs.map((q) => q.text.map((x) => x.ch ?? '').join('')))))));
+    check(t.includes('서울시 중구 세종대로 1'), '이어서 한 뒤에도 한글 파일로 저장됨');
+  }
+
   if (process.env.HWP_SAMPLE) {
     step('실제 한글 문서 (HWP_SAMPLE)');
     const t0 = Date.now();
@@ -399,7 +447,7 @@ try {
   {
     const c3 = await browser.newContext({ ...devices['Pixel 7'] });
     const p3 = await c3.newPage();
-    p3.on('pageerror', (e) => errors.push(e.message));
+    p3.on('pageerror', (e) => { errors.push(e.message); console.log(`    [pageerror] ${e.message}\n${e.stack}`); });
     await p3.goto(url);
     await p3.evaluate(() => navigator.serviceWorker.ready);
     await p3.reload();
@@ -426,7 +474,7 @@ try {
   for (const [name, device] of [['20-ipad-portrait', devices['iPad Pro 11']], ['21-ipad-landscape', devices['iPad Pro 11 landscape']]]) {
     const c2 = await browser.newContext({ ...device });
     const p = await c2.newPage();
-    p.on('pageerror', (e) => errors.push(e.message));
+    p.on('pageerror', (e) => { errors.push(e.message); console.log(`    [pageerror] ${e.message}\n${e.stack}`); });
     await p.goto(`${url}?debug`);
     await p.setInputFiles('#file-open', fx.forms);
     await p.waitForSelector('.page-canvas');
