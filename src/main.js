@@ -548,29 +548,16 @@ async function saveHwp() {
   }
   const name = hwpSaveName();
   const file = new File([bytes], name, { type: 'application/x-hwp' });
-  let shared = false;
   try {
-    if (navigator.canShare?.({ files: [file] })) {
-      await navigator.share({ files: [file], title: name });
-      shared = true;
-    }
+    await deliverFile(file, () => {
+      hw.dirty = false;
+      updateButtons();
+      scheduleAutosave();
+      toast(`한글 파일로 저장했습니다: ${name} (${formatSize(bytes.length)})${hw.values.size ? '' : ' · 채운 칸이 없어 원본과 같습니다'}`, { duration: 5000 });
+    });
   } catch (err) {
-    if (err?.name === 'AbortError') return;
-    // fall back to a download (the share needs a fresh tap after a long build)
+    showError('한글 파일을 저장하지 못했습니다', err);
   }
-  if (!shared) {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(file);
-    a.download = name;
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 30_000);
-  }
-  hw.dirty = false;
-  updateButtons();
-  scheduleAutosave();
-  toast(`한글 파일로 저장했습니다: ${name} (${formatSize(bytes.length)})${hw.values.size ? '' : ' · 채운 칸이 없어 원본과 같습니다'}`, { duration: 5000 });
 }
 
 /** Restores an autosaved Hangul form: the original file and the typed values. */
@@ -2289,9 +2276,9 @@ async function afterSave(name, size, problems) {
 
 const formatSize = (n) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
-function downloadBytes(bytes, name) {
+function downloadBytes(data, name) {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+  a.href = URL.createObjectURL(data instanceof Blob ? data : new Blob([data], { type: 'application/pdf' }));
   a.download = name;
   document.body.append(a);
   a.click();
@@ -2303,8 +2290,7 @@ async function downloadPdf(name = defaultName()) {
   if (!state.pages.length) return;
   try {
     const { bytes, problems } = await withBusy('PDF를 만드는 중…', buildPdf);
-    downloadBytes(bytes, name);
-    await afterSave(name, bytes.length, problems);
+    await deliverFile(new File([bytes], name, { type: 'application/pdf' }), () => afterSave(name, bytes.length, problems));
   } catch (err) {
     showError('저장하지 못했습니다', err);
   }
@@ -2357,11 +2343,33 @@ async function sharePdf() {
     return showError('PDF를 만들지 못했습니다', err);
   }
   const name = defaultName();
-  const file = new File([built.bytes], name, { type: 'application/pdf' });
-  const share = async () => {
+  try {
+    await deliverFile(new File([built.bytes], name, { type: 'application/pdf' }), () => afterSave(name, built.bytes.length, built.problems), { share: true });
+  } catch (err) {
+    showError('공유하지 못했습니다', err);
+  }
+}
+
+/**
+ * Hands a finished file to the user. On iPhone and iPad a web app cannot put
+ * a download into the Files app reliably (from the home screen it often goes
+ * nowhere), so the share sheet opens instead: "파일에 저장" there lets the
+ * user pick the folder. Elsewhere the file is downloaded.
+ * onSaved runs once the file has actually been handed over.
+ */
+async function deliverFile(file, onSaved, { share = false } = {}) {
+  let canShare = false;
+  try { canShare = !!navigator.canShare?.({ files: [file] }); } catch { /* unsupported */ }
+  if (!(canShare && (share || IS_IOS))) {
+    downloadBytes(file, file.name);
+    await onSaved();
+    return;
+  }
+  const open = async () => {
     try {
-      await navigator.share({ files: [file], title: name });
-      await afterSave(name, built.bytes.length, built.problems);
+      // Files only: a title or text would be saved as an extra file on iOS.
+      await navigator.share({ files: [file] });
+      await onSaved();
       return true;
     } catch (err) {
       if (err?.name === 'AbortError') return true; // closed the share sheet
@@ -2369,17 +2377,13 @@ async function sharePdf() {
       throw err;
     }
   };
-  try {
-    if (await share()) return;
-    // Building took too long for the browser to treat it as the same tap.
-    await showSheet({
-      title: 'PDF 준비 완료',
-      content: h('p', { class: 'dialog-text' }, `${name} (${formatSize(built.bytes.length)})\n공유 메뉴에서 프린트, "파일"에 저장, 메시지 보내기를 고를 수 있습니다.`),
-      actions: [{ label: '닫기', value: null }, { label: '공유하기', primary: true, onClick: () => { share().catch((err) => showError('공유하지 못했습니다', err)); } }],
-    });
-  } catch (err) {
-    showError('공유하지 못했습니다', err);
-  }
+  if (await open()) return;
+  // Making the file took too long for the browser to treat it as the same tap.
+  await showSheet({
+    title: '파일 준비 완료',
+    content: h('p', { class: 'dialog-text' }, `${file.name} (${formatSize(file.size)})\n${IS_IOS ? '공유 창에서 "파일에 저장"을 누르고 저장할 폴더를 고르세요. 프린트·메시지 보내기도 여기서 합니다.' : '공유 창에서 보낼 곳을 고르세요.'}`),
+    actions: [{ label: '닫기', value: null }, { label: IS_IOS ? '저장 · 공유' : '공유하기', primary: true, onClick: () => { open().catch((err) => showError('공유하지 못했습니다', err)); } }],
+  });
 }
 
 async function saveMenu() {
@@ -2388,8 +2392,10 @@ async function saveMenu() {
   const item = (ic, title, sub, value) => h('button', { class: 'menu-item', 'data-value': value }, icon(ic), h('span', { class: 'menu-text' }, h('strong', {}, title), h('span', { class: 'muted small' }, sub)));
   const list = h('div', { class: 'menu-list' },
     share ? item('print', '공유 · 인쇄', '프린트, "파일"에 저장, 카카오톡·메일로 보내기', 'share') : null,
-    item('download', '편집한 PDF 다운로드', `${defaultName()}`, 'download'),
-    item('saveAs', '다른 이름으로 저장', '파일 이름을 정해서 저장', 'saveas'),
+    IS_IOS
+      ? item('download', '"파일"에 저장', `${defaultName()} · 공유 창에서 "파일에 저장" → 폴더 선택`, 'download')
+      : item('download', '편집한 PDF 다운로드', `${defaultName()} · 다운로드 폴더에 저장`, 'download'),
+    item('saveAs', '다른 이름으로 저장', IS_IOS ? '파일 이름을 정한 뒤 "파일에 저장"으로 폴더 선택' : (window.showSaveFilePicker ? '파일 이름과 저장할 폴더를 직접 선택' : '파일 이름을 정해 다운로드 폴더에 저장'), 'saveas'),
     state.hwp ? item('edit', '한글 파일(HWP)로 저장', `${hwpSaveName()} · 표 칸에 쓴 내용만 들어갑니다`, 'hwp') : null,
     h('p', { class: 'muted small menu-note' }, state.hwp
       ? '원본 파일은 바뀌지 않습니다. PDF에는 모든 편집이, 한글 파일에는 [한글 칸]으로 채운 내용만 들어갑니다 (글자 입력·서명·주석·페이지 편집은 PDF에만).'

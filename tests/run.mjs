@@ -470,6 +470,35 @@ try {
   }
 
   // -------------------------------------------------------------------------
+  step('iPhone 저장: 공유 창의 "파일에 저장"으로');
+  {
+    const c4 = await browser.newContext({ ...devices['iPhone 13'] });
+    // Look like iOS and record what is handed to the share sheet.
+    await c4.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', { get: () => 'iPhone' });
+      window.__shared = [];
+      navigator.canShare = (d) => !!d?.files?.length;
+      navigator.share = async (d) => { window.__shared.push({ names: d.files.map((f) => f.name), sizes: d.files.map((f) => f.size), extra: Object.keys(d).filter((k) => k !== 'files') }); };
+    });
+    const p4 = await c4.newPage();
+    p4.on('pageerror', (e) => { errors.push(e.message); console.log(`    [pageerror] ${e.message}`); });
+    let downloaded = false;
+    p4.on('download', () => { downloaded = true; });
+    await p4.goto(`${url}?debug`);
+    await p4.setInputFiles('#file-open', fx.forms);
+    await p4.waitForSelector('.page-canvas');
+    await p4.locator('#btn-share').click();
+    check(await p4.locator('.menu-item[data-value="download"]').textContent().then((t) => t.includes('"파일"에 저장')), '저장 메뉴에 "파일에 저장" 표시');
+    await p4.locator('.menu-item[data-value="saveas"]').click();
+    await p4.locator('.sheet-wrap.open input').fill('내 계약서');
+    await p4.locator('.sheet-wrap.open .sheet').getByRole('button', { name: '저장', exact: true }).click();
+    await p4.waitForFunction(() => window.__shared.length === 1, null, { timeout: 30_000 }).catch(() => {});
+    const shared = await p4.evaluate(() => window.__shared);
+    check(shared.length === 1 && shared[0].names[0] === '내 계약서.pdf' && shared[0].sizes[0] > 1000 && !shared[0].extra.length, `다른 이름으로 저장 → 공유 창에 "내 계약서.pdf" 파일만 전달 (${JSON.stringify(shared)})`);
+    check(!downloaded, '다운로드로 보내지 않음 (iOS에서는 파일 앱에 남지 않음)');
+    await c4.close();
+  }
+
   step('iPad 화면');
   for (const [name, device] of [['20-ipad-portrait', devices['iPad Pro 11']], ['21-ipad-landscape', devices['iPad Pro 11 landscape']]]) {
     const c2 = await browser.newContext({ ...device });
