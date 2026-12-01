@@ -8,7 +8,7 @@
     "prebuild": "node scripts/copy-assets.mjs && node tools/kordoc/build.mjs",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node tools/kordoc/selftest.mjs && node tests/run.mjs",
+    "test": "node tools/kordoc/selftest.mjs && node tests/taxinvoice-check.mjs && node tests/run.mjs",
     "kordoc:check": "node tools/kordoc/check.mjs"
   },
   "repository": {

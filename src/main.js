@@ -61,6 +61,7 @@ const state = {
   // typed into, which can also be saved back into a Hangul file.
   // { original, name, tables, cells (per page of source 0), values: Map, dirty, form }
   hwp: null,
+  taxXml: [], // original XML files of the electronic tax invoices opened: { name, bytes }
   pencilOnly: readPref('pencilOnly', false),
 };
 
@@ -181,6 +182,47 @@ async function convertHwpFile(file, bytes) {
 }
 
 const isHwpName = (name) => /\.hwp$/i.test(name || '');
+const isTaxInvoiceName = (name) => /\.(xml|html?)$/i.test(name || '');
+const looksLikeMarkup = (b) => {
+  let i = b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? 3 : 0;
+  while (i < b.length && i < 64 && (b[i] === 0x20 || b[i] === 0x0a || b[i] === 0x0d || b[i] === 0x09)) i++;
+  return b[i] === 0x3c; // '<'
+};
+
+// The business (or resident) registration number that opened the last secure
+// mail: tried first for the next one (several invoices to the same business).
+// Kept in memory only.
+let lastTaxPassword = null;
+
+/** Opens a Hometax secure mail (.html) or a tax invoice XML; null if cancelled. */
+async function openTaxInvoiceFile(file, bytes) {
+  const { openTaxInvoice } = await import('./taxinvoice/index.js');
+  const { loadFont } = await import('./hwp/browser.js');
+  let triedRemembered = false;
+  let last = null;
+  const askPassword = async (hint, wrong) => {
+    if (lastTaxPassword && !triedRemembered) {
+      triedRemembered = true;
+      last = lastTaxPassword;
+      return last;
+    }
+    // A wrong remembered number is not the user's mistake: ask without saying so.
+    const typedWrong = wrong && last !== lastTaxPassword;
+    const pw = await promptDialog({
+      title: '국세청 보안메일 열기',
+      label: `${typedWrong ? '번호가 맞지 않습니다. 다시 입력하세요.\n' : ''}"${file.name}"\n${hint || '사업자등록번호(10자리) 또는 주민등록번호(13자리)를 입력하세요.'}`,
+      type: 'text', inputmode: 'numeric', ok: '열기',
+      help: '메일을 이 기기 안에서 풉니다. 번호와 세금계산서는 어디에도 전송되지 않습니다.',
+      validate: (v) => (/^\d{10}$|^\d{13}$/.test(v.replace(/\D/g, '')) ? null : '숫자 10자리(사업자) 또는 13자리(주민)를 입력하세요.'),
+    });
+    last = pw == null ? null : pw.replace(/\D/g, '');
+    return last;
+  };
+  const out = await openTaxInvoice(bytes, file.name || 'invoice', askPassword, { loadFont });
+  if (out && last) lastTaxPassword = last; // remembered only once it has opened a mail
+  return out;
+}
+
 const hwpSignature = (b) => b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0 && new TextDecoder('latin1').decode(b.subarray(0, Math.min(b.length, 65536))).includes('HWP Document File');
 
 /**
@@ -189,6 +231,12 @@ const hwpSignature = (b) => b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b
  */
 async function readPdfFile(file) {
   let bytes = new Uint8Array(await file.arrayBuffer());
+  if (isTaxInvoiceName(file.name) || looksLikeMarkup(bytes)) {
+    const out = await openTaxInvoiceFile(file, bytes);
+    if (!out) return null;
+    const id = out.invoice.issueId || (file.name || '세금계산서').replace(/\.[^.]+$/, '');
+    return { bytes: out.pdf, encrypted: false, name: `전자세금계산서_${id}.pdf`, taxInvoice: out };
+  }
   if (isHwpName(file.name) || hwpSignature(bytes)) {
     const out = await convertHwpFile(file, bytes);
     const hwpName = /\.hwp$/i.test(file.name || '') ? file.name : `${file.name || '문서'}.hwp`;
@@ -297,6 +345,7 @@ function resetDocument() {
   state.formTouched = new Set();
   state.sensitive = false;
   state.hwp = null;
+  state.taxXml = [];
 }
 
 async function openFile(file) {
@@ -311,10 +360,12 @@ async function openFile(file) {
       state.sensitive = !!read.hadPassword;
       state.pages = await loadSource(read.bytes, state.fileName);
       if (read.hwp) state.hwp = { ...read.hwp, values: new Map(), dirty: false, form: null };
+      if (read.taxInvoice) state.taxXml = [...read.taxInvoice.xmlFiles];
       resetHistory();
       afterOpen();
     });
     if (read.converted) hwpNotice(read);
+    else if (read.taxInvoice) taxNotice(read.taxInvoice);
     else if (read.hadPassword) toast('비밀번호를 해제했습니다. 보안을 위해 이 문서는 자동 저장하지 않습니다.', { duration: 5000 });
     else if (read.encrypted) toast('편집 제한이 걸린 PDF를 열었습니다. 저장하면 제한이 풀린 파일이 됩니다.', { duration: 5000 });
     if (state.sensitive) await store.clearSession().catch(() => {});
@@ -326,6 +377,27 @@ async function openFile(file) {
   } catch (err) {
     showError('PDF를 열지 못했습니다', err);
   }
+}
+
+function taxNotice({ invoice: inv, differences }) {
+  const won = (v) => (v == null ? '' : `${Number(v).toLocaleString('ko-KR')}원`);
+  const lines = [
+    `${inv.supplier?.name || ''} → ${inv.buyer?.name || ''}`,
+    `작성일자 ${inv.date.replace(/^(\d{4})(\d{2})(\d{2}).*/, '$1-$2-$3')} · 합계 ${won(inv.grandTotal)}`,
+    '',
+    inv.signature
+      ? '국세청 전자서명이 들어 있는 원본 XML입니다. 진위는 홈택스 [전자세금계산서 조회]에서 승인번호로 확인할 수 있습니다.'
+      : '전자서명이 없는 XML입니다. 진위는 홈택스에서 확인하세요.',
+    '화면의 PDF는 보기·인쇄용 사본입니다. 법적 원본인 XML은 저장 메뉴의 [원본 XML 저장]으로 보관하세요.',
+  ];
+  if (differences.length) {
+    lines.push('', '메일 화면과 원본 XML이 다른 칸이 있습니다 (PDF는 원본 XML을 따름):', ...differences.map((d) => `• ${d}`));
+  }
+  showSheet({
+    title: differences.length ? '세금계산서를 열었습니다 · 확인 필요' : '세금계산서를 열었습니다',
+    content: h('p', { class: 'dialog-text' }, lines.join('\n')),
+    actions: [{ label: '확인', primary: true }],
+  });
 }
 
 function hwpNotice(read) {
@@ -591,6 +663,17 @@ function afterOpen() {
   checkForms();
 }
 
+/** Opens the first file and adds the pages of the others (e.g. a month of tax invoices). */
+async function openFiles(files) {
+  if (!files.length) return;
+  await openFile(files[0]);
+  if (files.length > 1 && state.pages.length) await appendFiles(files.slice(1));
+}
+
+async function appendFiles(files) {
+  for (const f of files) await appendFile(f);
+}
+
 async function appendFile(file) {
   if (!file || !state.pages.length) return;
   try {
@@ -601,12 +684,14 @@ async function appendFile(file) {
       const at = state.current + 1;
       state.pages.splice(at, 0, ...pages);
       if (read.hadPassword) state.sensitive = true;
+      if (read.taxInvoice) state.taxXml.push(...read.taxInvoice.xmlFiles);
       commit();
       rebuild();
       scrollToPage(at);
       toast(`${file.name}의 ${pages.length}쪽을 추가했습니다.`);
     });
     if (read.converted && read.warnings.length) hwpNotice(read);
+    if (read.taxInvoice?.differences.length) taxNotice(read.taxInvoice);
     if (state.sensitive) store.clearSession().catch(() => {});
     else store.saveSources(state.sources).catch((err) => console.warn('autosave', err));
   } catch (err) {
@@ -638,6 +723,7 @@ function scheduleAutosave(delay = 800) {
       formValues: structuredCloneSafe(formValues),
       formTouched: [...state.formTouched],
       hwpValues: state.hwp ? [...state.hwp.values.values()] : null,
+      taxXml: state.taxXml,
       hwpDirty: !!state.hwp?.dirty,
       dirty: isDirty(),
     }).catch((err) => console.warn('autosave', err));
@@ -687,6 +773,7 @@ async function restoreSession(session) {
       });
       state.pages = session.state.pages;
       if (session.hwp && session.state.hwpValues) await restoreHwp(session.hwp, session.state);
+      state.taxXml = session.state.taxXml || [];
       state.formTouched = new Set(session.state.formTouched || []);
       state.formDirty = state.formTouched.size > 0;
       resetHistory();
@@ -2357,18 +2444,23 @@ async function sharePdf() {
  * user pick the folder. Elsewhere the file is downloaded.
  * onSaved runs once the file has actually been handed over.
  */
-async function deliverFile(file, onSaved, { share = false } = {}) {
+function deliverFile(file, onSaved, opts) {
+  return deliverFiles([file], onSaved, opts);
+}
+
+async function deliverFiles(files, onSaved, { share = false } = {}) {
+  const file = files[0];
   let canShare = false;
-  try { canShare = !!navigator.canShare?.({ files: [file] }); } catch { /* unsupported */ }
+  try { canShare = !!navigator.canShare?.({ files }); } catch { /* unsupported */ }
   if (!(canShare && (share || IS_IOS))) {
-    downloadBytes(file, file.name);
+    for (const f of files) downloadBytes(f, f.name);
     await onSaved();
     return;
   }
   const open = async () => {
     try {
       // Files only: a title or text would be saved as an extra file on iOS.
-      await navigator.share({ files: [file] });
+      await navigator.share({ files });
       await onSaved();
       return true;
     } catch (err) {
@@ -2381,7 +2473,7 @@ async function deliverFile(file, onSaved, { share = false } = {}) {
   // Making the file took too long for the browser to treat it as the same tap.
   await showSheet({
     title: '파일 준비 완료',
-    content: h('p', { class: 'dialog-text' }, `${file.name} (${formatSize(file.size)})\n${IS_IOS ? '공유 창에서 "파일에 저장"을 누르고 저장할 폴더를 고르세요. 프린트·메시지 보내기도 여기서 합니다.' : '공유 창에서 보낼 곳을 고르세요.'}`),
+    content: h('p', { class: 'dialog-text' }, `${files.length > 1 ? `${file.name} 외 ${files.length - 1}개` : file.name} (${formatSize(files.reduce((a, f) => a + f.size, 0))})\n${IS_IOS ? '공유 창에서 "파일에 저장"을 누르고 저장할 폴더를 고르세요. 프린트·메시지 보내기도 여기서 합니다.' : '공유 창에서 보낼 곳을 고르세요.'}`),
     actions: [{ label: '닫기', value: null }, { label: IS_IOS ? '저장 · 공유' : '공유하기', primary: true, onClick: () => { open().catch((err) => showError('공유하지 못했습니다', err)); } }],
   });
 }
@@ -2397,6 +2489,7 @@ async function saveMenu() {
       : item('download', '편집한 PDF 다운로드', `${defaultName()} · 다운로드 폴더에 저장`, 'download'),
     item('saveAs', '다른 이름으로 저장', IS_IOS ? '파일 이름을 정한 뒤 "파일에 저장"으로 폴더 선택' : (window.showSaveFilePicker ? '파일 이름과 저장할 폴더를 직접 선택' : '파일 이름을 정해 다운로드 폴더에 저장'), 'saveas'),
     state.hwp ? item('edit', '한글 파일(HWP)로 저장', `${hwpSaveName()} · 표 칸에 쓴 내용만 들어갑니다`, 'hwp') : null,
+    state.taxXml.length ? item('download', '원본 XML 저장', `전자세금계산서 ${state.taxXml.length}건 · 법적 원본(국세청 표준 XML)`, 'taxxml') : null,
     h('p', { class: 'muted small menu-note' }, state.hwp
       ? '원본 파일은 바뀌지 않습니다. PDF에는 모든 편집이, 한글 파일에는 [한글 칸]으로 채운 내용만 들어갑니다 (글자 입력·서명·주석·페이지 편집은 PDF에만).'
       : '원본 파일은 바뀌지 않습니다. 편집한 내용은 새 PDF 파일로 저장됩니다.'),
@@ -2410,6 +2503,17 @@ async function saveMenu() {
   else if (v === 'download') downloadPdf();
   else if (v === 'saveas') saveAs();
   else if (v === 'hwp') saveHwp();
+  else if (v === 'taxxml') saveTaxXml();
+}
+
+/** Saves the original tax invoice XML files (the legal originals). */
+async function saveTaxXml() {
+  const files = state.taxXml.map((x) => new File([x.bytes], x.name, { type: 'application/xml' }));
+  try {
+    await deliverFiles(files, () => toast(`원본 XML ${files.length}건을 저장했습니다.`));
+  } catch (err) {
+    showError('XML을 저장하지 못했습니다', err);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2427,8 +2531,8 @@ async function openMenu() {
     icon(ic), h('span', { class: 'menu-text' }, h('strong', {}, title), sub ? h('span', { class: 'muted small' }, sub) : null),
     toggle != null ? h('span', { class: `switch ${toggle ? 'on' : ''}`, 'aria-hidden': 'true' }) : null);
   const list = h('div', { class: 'menu-list' },
-    item('open', '문서 열기', 'open', { sub: 'PDF 또는 한글(HWP) 문서' }),
-    item('fileAdd', '다른 문서의 페이지 추가', 'append', { disabled: !has, sub: 'PDF 또는 한글(HWP) 문서' }),
+    item('open', '문서 열기', 'open', { sub: 'PDF · 한글(HWP) · 전자세금계산서' }),
+    item('fileAdd', '다른 문서의 페이지 추가', 'append', { disabled: !has, sub: 'PDF · 한글(HWP) · 전자세금계산서 (여러 개 선택 가능)' }),
     item('share', '저장 · 공유', 'save', { disabled: !has }),
     item('ocr', '문자 인식 (OCR) – 이 페이지', 'ocr', { disabled: !has, sub: '스캔·사진 PDF의 글자를 검색 가능하게' }),
     item('ocr', '문자 인식 (OCR) – 모든 페이지', 'ocr-all', { disabled: !has }),
@@ -2471,6 +2575,7 @@ function showAbout() {
         h('li', {}, '전자서명(인증서)이 들어 있던 PDF는 편집하면 그 인증이 더 이상 유효하지 않습니다.'),
         h('li', {}, '비밀번호로 열었던 PDF를 저장하면 비밀번호가 없는 파일이 됩니다.'),
         h('li', {}, '한글(HWP) 문서는 이 기기에서 PDF로 변환해 엽니다. 원본 글꼴 대신 나눔명조·나눔고딕을 쓰므로 글자 모양과 줄 안 간격이 조금 다를 수 있습니다. 결과는 PDF로 저장됩니다. 양식의 표 칸은 [편집 → 한글 칸]으로 채워 한글(HWP) 파일로도 저장할 수 있습니다 (오픈소스 kordoc, MIT 라이선스로 원본 서식을 그대로 둔 채 칸의 글자만 바꿉니다). 개방형 문서(HWPX)와 암호·배포용 문서는 열 수 없습니다.'),
+        h('li', {}, '국세청 전자세금계산서: 홈택스 보안메일(.html)은 사업자등록번호로 이 기기에서 풀고, 표준 XML(법적 원본)을 세금계산서 서식 PDF로 보여 줍니다. 홈택스 서버에 접속하지 않습니다. 전자서명의 진위는 홈택스에서 승인번호로 확인하세요. 저장 메뉴의 [원본 XML 저장]으로 원본을 보관할 수 있습니다.'),
       ),
       h('p', { class: 'muted small' }, 'PDF.js · pdf-lib · qpdf · Tesseract.js · 나눔고딕/나눔명조(SIL OFL)를 사용합니다.'),
       h('p', { class: 'muted small' }, '본 제품은 한글과컴퓨터의 한/글 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다.'),
@@ -2759,8 +2864,8 @@ function wire() {
   $('page-pill').onclick = gotoPageDialog;
   $('panel-close').onclick = () => openPanel(false);
   $('panel-backdrop').onclick = () => openPanel(false);
-  $('file-open').onchange = (e) => { openFile(e.target.files[0]); e.target.value = ''; };
-  $('file-append').onchange = (e) => { appendFile(e.target.files[0]); e.target.value = ''; };
+  $('file-open').onchange = (e) => { openFiles([...e.target.files]); e.target.value = ''; };
+  $('file-append').onchange = (e) => { appendFiles([...e.target.files]); e.target.value = ''; };
   $('file-image').onchange = (e) => { insertImage(e.target.files[0]); e.target.value = ''; };
   $('file-photo').onchange = async (e) => {
     const file = e.target.files[0];
@@ -2812,7 +2917,7 @@ function wire() {
     e.preventDefault();
     app.classList.remove('dragover');
     const files = [...e.dataTransfer.files];
-    const file = files.find((f) => f.type === 'application/pdf' || /\.(pdf|hwp)$/i.test(f.name));
+    const file = files.find((f) => isDocument(f));
     const img = files.find((f) => f.type.startsWith('image/'));
     if (file) {
       if (state.pages.length) {
@@ -2870,12 +2975,12 @@ function wire() {
 // "open with" on computers (file handling). iOS offers neither to web apps.
 // ---------------------------------------------------------------------------
 
-const isDocument = (f) => f && (/\.(pdf|hwp)$/i.test(f.name) || f.type === 'application/pdf');
+const isDocument = (f) => f && (/\.(pdf|hwp|xml|html?)$/i.test(f.name) || f.type === 'application/pdf');
 
 async function openIncoming(files) {
   const docs = files.filter(isDocument);
   if (!docs.length) {
-    if (files.length) alertDialog('PDF 또는 한글(HWP) 파일만 열 수 있습니다.', '열 수 없는 파일');
+    if (files.length) alertDialog('PDF, 한글(HWP), 전자세금계산서(보안메일 .html·.xml) 파일만 열 수 있습니다.', '열 수 없는 파일');
     return;
   }
   await openFile(docs[0]);

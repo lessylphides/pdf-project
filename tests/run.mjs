@@ -443,6 +443,66 @@ try {
   }
 
   // -------------------------------------------------------------------------
+  step('국세청 전자세금계산서 (보안메일 .html · XML)');
+  {
+    const { makeTaxInvoiceXml, makeSecureMail, FIXTURE_PASSWORD } = await import('./taxinvoice-fixture.mjs');
+    const xml1 = makeTaxInvoiceXml();
+    const xml2 = makeTaxInvoiceXml({ issueId: '202611200000000087654321', item: '두번째 품목 시럽', supply: 40000, tax: 4000 });
+    let remote = 0;
+    const onReq = (r) => { if (/hometax\.go\.kr/.test(r.url())) remote++; };
+    page.on('request', onReq);
+    await page.setInputFiles('#file-open', { name: 'NTS_eTaxInvoice.html', mimeType: 'text/html', buffer: Buffer.from(makeSecureMail(xml1)) });
+    const first = await Promise.race([
+      page.waitForSelector('.sheet-wrap.open h2:has-text("국세청 보안메일 열기")', { timeout: 30_000 }).then(() => 'pw'),
+      page.waitForSelector('.sheet-wrap.open h2:has-text("확인")', { timeout: 30_000 }).then(() => 'confirm'),
+    ]);
+    if (first === 'confirm') {
+      await sheetButton('새 파일 열기').click();
+      await page.waitForSelector('.sheet-wrap.open h2:has-text("국세청 보안메일 열기")');
+    }
+    await sheetOpen();
+    await page.locator('.sheet-wrap.open input').fill('111-11-11111');
+    await sheetButton('열기').click();
+    await page.waitForSelector('.sheet-wrap.open .field-label:has-text("맞지 않습니다")', { timeout: 30_000 });
+    check(true, '틀린 사업자번호는 다시 물어봄');
+    await sheetOpen();
+    await page.locator('.sheet-wrap.open input').fill('123-45-67890');
+    await sheetButton('열기').click();
+    await page.waitForSelector('.sheet-wrap.open h2:has-text("세금계산서를 열었습니다")', { timeout: 60_000 });
+    const notice = await page.locator('.sheet-wrap.open .dialog-text').textContent();
+    await shot('15-phone-taxinvoice-notice');
+    check(notice.includes('공급자 종목: 커피원두 (메일 화면: 식품)'), '메일 화면과 원본 XML이 다른 칸을 알려 줌');
+    await sheetButton('확인').click();
+    await page.waitForSelector('.page-canvas');
+    check((await page.locator('#doc-title').textContent()).startsWith('전자세금계산서_202611150000000012345678'), '파일 이름에 승인번호');
+    await page.locator('#btn-search').click();
+    await page.locator('#search-input').fill('테스트상사');
+    check(await until(() => document.getElementById('search-count').textContent === '1 / 1'), '세금계산서 글자 검색');
+    await page.locator('#search-close').click();
+    await shot('16-phone-taxinvoice');
+    check(remote === 0, '홈택스 서버에 아무 요청도 보내지 않음');
+    // A second invoice (plain XML) added to the same PDF.
+    await page.setInputFiles('#file-append', { name: '202611200000000087654321.xml', mimeType: 'text/xml', buffer: Buffer.from(xml2) });
+    await page.waitForFunction(() => window.__pdfEditor.state.pages.length === 2, null, { timeout: 30_000 }).catch(() => {});
+    check((await app()).pages.length === 2, 'XML 세금계산서를 페이지로 추가');
+    await page.locator('#btn-share').click();
+    const xmlDownloads = [];
+    const onDl = (d) => xmlDownloads.push(d);
+    page.on('download', onDl);
+    await page.locator('.menu-item[data-value="taxxml"]').click();
+    await page.waitForFunction(() => true);
+    for (let i = 0; i < 50 && xmlDownloads.length < 2; i++) await page.waitForTimeout(100);
+    page.off('download', onDl);
+    const got = await Promise.all(xmlDownloads.map(async (d) => readFileSync(await d.path(), 'utf8')));
+    check(got.length === 2 && got.includes(xml1) && got.includes(xml2), `원본 XML 2건이 원래 내용 그대로 저장됨 (${got.length}건)`);
+    const tiPdf = await saveViaMenu();
+    const tiText = await pdfText(tiPdf);
+    const t1 = tiText[0].text.replace(/\s+/g, ''), t2 = tiText[1]?.text.replace(/\s+/g, '') || '';
+    check(t1.includes('테스트상사') && t1.includes('275,000') && t1.includes('123-45-67890') && t1.includes('11월납품분&배송비포함'), 'PDF 1쪽: 공급자·합계·등록번호·비고');
+    check(t2.includes('두번째품목시럽') && t2.includes('44,000'), 'PDF 2쪽: 두 번째 세금계산서');
+    page.off('request', onReq);
+  }
+
   step('공유받은 파일 열기 (Android 공유 메뉴)');
   {
     const c3 = await browser.newContext({ ...devices['Pixel 7'] });

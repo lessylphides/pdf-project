@@ -13,7 +13,7 @@ const FONT_URLS = {
   'myeongjo-400': myeongjo400, 'myeongjo-700': myeongjo700, 'myeongjo-800': myeongjo800,
 };
 
-async function loadFont(key) {
+export async function loadFont(key) {
   const res = await fetch(FONT_URLS[key]);
   if (!res.ok) throw new Error(`글꼴을 불러오지 못했습니다 (${key})`);
   return new Uint8Array(await res.arrayBuffer());
