@@ -49,7 +49,13 @@ export function readHeader(html) {
   }).filter(Boolean);
   const get = (k) => entries.find(([n]) => n === k)?.[1];
   const all = (k) => entries.filter(([n]) => n === k).map(([, v]) => v);
-  const names = all('AttachFileName'), tags = all('AttachFileTagID'), sizes = all('AttachFileSize');
+  // Several attachments appear as repeated lines, "a|b" lists or numbered keys (AttachFileName1 …).
+  const list = (k) => {
+    const repeated = all(k).flatMap((v) => v.split('|'));
+    for (let i = 1; get(`${k}${i}`) != null; i++) repeated.push(get(`${k}${i}`));
+    return repeated.filter((v) => v !== '');
+  };
+  const names = list('AttachFileName'), tags = list('AttachFileTagID'), sizes = list('AttachFileSize');
   return {
     algorithm: get('ContentEncryptionAlgorithm'),
     hint: get('HintKey') || '',
@@ -59,34 +65,54 @@ export function readHeader(html) {
 }
 
 const ZERO_IV = new Uint8Array(16);
+export const ALGORITHMS = { 1: 'AES', 2: 'SEED', 3: 'ARIA' };
+
+/** AES-CBC with the browser's own implementation; null when the key is wrong. */
+async function aesCbcDecrypt(key, iv, data) {
+  try {
+    const k = await crypto.subtle.importKey('raw', key, 'AES-CBC', false, ['decrypt']);
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, k, data));
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Opens a secure mail.
  * @param {string} html the .html file as text
  * @param {string} password business or resident registration number (hyphens are ignored)
- * @returns {{ body: string, attachments: { name: string, bytes: Uint8Array }[] } | null} null for a wrong number
+ * @returns {Promise<{ body: string, attachments: { name: string, bytes: Uint8Array }[], algorithm: string } | null>} null for a wrong number
  */
-export function openSecureMail(html, password) {
+export async function openSecureMail(html, password) {
   const header = readHeader(html);
-  if (header.algorithm !== '2') {
-    throw new SecureMailError(`이 보안메일의 암호 방식(${header.algorithm})은 아직 지원하지 않습니다. 홈택스에서 세금계산서 XML을 내려받아 열어 주세요.`);
+  const algorithm = ALGORITHMS[header.algorithm];
+  // SEED is what Hometax uses today. AES is accepted too (the format allows
+  // it); ARIA is not supported.
+  if (algorithm !== 'SEED' && algorithm !== 'AES') {
+    throw new SecureMailError(`이 보안메일의 암호 방식(${algorithm || header.algorithm})은 아직 지원하지 않습니다. 홈택스에서 세금계산서 XML을 내려받아 열어 주세요.`);
   }
   const digits = String(password).replace(/[^0-9A-Za-z]/g, '');
   const key = md5(new TextEncoder().encode(digits));
-  const decrypt = (s) => (s ? seedCbcDecrypt(key, ZERO_IV, b64(s)) : null);
+  const decrypt = async (s) => {
+    if (!s) return null;
+    const data = b64(s);
+    return algorithm === 'SEED' ? seedCbcDecrypt(key, ZERO_IV, data) : aesCbcDecrypt(key, ZERO_IV, data);
+  };
   if (header.hashKey) {
-    const check = decrypt(header.hashKey);
-    if (!check || new TextDecoder().decode(check) !== toHex(key)) return null;
+    const check = await decrypt(header.hashKey);
+    if (!check || new TextDecoder().decode(check).trim().toLowerCase() !== toHex(key)) return null;
   }
-  const bodyBytes = decrypt(field(html, 'idCriPcContents'));
+  const bodyBytes = (await decrypt(field(html, 'idCriPcContents'))) || (await decrypt(field(html, 'idCriMobileContents')));
   if (!bodyBytes) return null;
   const attachments = [];
   for (const a of header.attachments) {
-    const enc = decrypt(field(html, a.tagId));
+    const enc = await decrypt(field(html, a.tagId));
     if (!enc) continue;
-    attachments.push({ name: a.name, bytes: b64(new TextDecoder().decode(enc)) });
+    // An attachment decrypts to base64 text of the file.
+    const text = new TextDecoder().decode(enc).trim();
+    attachments.push({ name: a.name, bytes: /^[A-Za-z0-9+/=\s]+$/.test(text) ? b64(text) : enc });
   }
-  return { body: new TextDecoder().decode(bodyBytes).replace(/^﻿/, ''), attachments, hint: header.hint };
+  return { body: new TextDecoder().decode(bodyBytes).replace(/^\uFEFF/, ''), attachments, hint: header.hint, algorithm };
 }
 
 const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');

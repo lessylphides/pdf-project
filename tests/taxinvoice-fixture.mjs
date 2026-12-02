@@ -3,6 +3,7 @@
 // business data.
 import { seedCbcEncrypt } from '../src/taxinvoice/seed.js';
 import { md5 } from '../src/taxinvoice/securemail.js';
+import { createCipheriv } from 'node:crypto';
 
 export const FIXTURE_PASSWORD = '1234567890';
 
@@ -68,13 +69,17 @@ const enc = new TextEncoder();
  * supplier's 종목 as "식품" while the XML says "커피원두", so the app's
  * "mail and XML differ" notice can be tested.
  */
-export function makeSecureMail(xml, password = FIXTURE_PASSWORD, name = '202611150000000012345678.xml') {
+export function makeSecureMail(xml, password = FIXTURE_PASSWORD, name = '202611150000000012345678.xml', { algorithm = 'SEED' } = {}) {
   const key = md5(enc.encode(password));
   const iv = new Uint8Array(16);
   const hex = Buffer.from(key).toString('hex');
-  const encrypt = (bytes) => b64(seedCbcEncrypt(key, iv, bytes));
+  const encrypt = (bytes) => {
+    if (algorithm === 'SEED') return b64(seedCbcEncrypt(key, iv, bytes));
+    const c = createCipheriv('aes-128-cbc', key, iv);
+    return b64(Buffer.concat([c.update(bytes), c.final()]));
+  };
   const header = [
-    'ContentEncryptionAlgorithm:2',
+    `ContentEncryptionAlgorithm:${algorithm === 'SEED' ? 2 : 1}`,
     'HintKey:주민등록번호(13자리), 사업자인 경우는 사업자등록번호(10자리)를 입력하시기 바랍니다.',
     `HashKey:${encrypt(enc.encode(hex))}`,
     'AttachFileCount:1',
