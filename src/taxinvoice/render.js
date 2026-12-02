@@ -44,8 +44,8 @@ export async function renderTaxInvoice(invoice, env) {
   };
   pdf.setTitle(`${title} ${formatIssueId(invoice.issueId)}`);
   pdf.setSubject(`${invoice.supplier?.name || ''} → ${invoice.buyer?.name || ''}`);
-  pdf.setCreator('PDF·한글 편집기');
-  pdf.setProducer('PDF·한글 편집기 (전자세금계산서 보기)');
+  pdf.setCreator('문서 편집기');
+  pdf.setProducer('문서 편집기 (전자세금계산서 보기)');
   pdf.setLanguage('ko-KR');
   new Layout(pdf, fonts, invoice, title).draw();
   return pdf.save();

@@ -736,7 +736,7 @@ async function restoreHwp(saved, sessionState) {
 function afterOpen() {
   $('empty').hidden = true;
   $('doc-title').textContent = state.fileName;
-  document.title = `${state.fileName} – PDF·한글 편집기`;
+  document.title = `${state.fileName} – 문서 편집기`;
   state.fitMode = true;
   fitWidth(true);
   setTab('view');
@@ -884,8 +884,8 @@ async function closeDocument() {
   history.saved = -1;
   rebuild();
   $('empty').hidden = false;
-  $('doc-title').textContent = 'PDF·한글 편집기';
-  document.title = 'PDF·한글 편집기';
+  $('doc-title').textContent = '문서 편집기';
+  document.title = '문서 편집기';
   openPanel(false);
   showRestoreCard();
 }
