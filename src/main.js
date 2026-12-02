@@ -62,6 +62,7 @@ const state = {
   // { original, name, tables, cells (per page of source 0), values: Map, dirty, form }
   hwp: null,
   taxXml: [], // original XML files of the electronic tax invoices opened: { name, bytes }
+  taxMail: new Map(), // source index -> { body } of a tax invoice opened from a secure mail
   pencilOnly: readPref('pencilOnly', false),
 };
 
@@ -189,38 +190,111 @@ const looksLikeMarkup = (b) => {
   return b[i] === 0x3c; // '<'
 };
 
-// The business (or resident) registration number that opened the last secure
-// mail: tried first for the next one (several invoices to the same business).
-// Kept in memory only.
+// The number that opened the last secure mail is tried first for the next one
+// (several invoices to the same business): kept in memory, and on this
+// device too when the user ticks "이 기기에 기억하기" (business numbers only;
+// a resident registration number is never stored).
 let lastTaxPassword = null;
+const savedTaxNumber = () => readPref('taxBizNo', null);
+
+/** Asks for the number that opens a secure mail: { value, remember } or null. */
+async function askTaxNumber(file, hint, wrong) {
+  const input = h('input', { class: 'field', type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: '숫자 10자리 (개인은 13자리)' });
+  const remember = h('input', { type: 'checkbox' });
+  remember.checked = readPref('taxRemember', true);
+  const error = h('p', { class: 'field-error', hidden: true });
+  let api;
+  const submit = () => {
+    const d = input.value.replace(/\D/g, '');
+    if (!/^\d{10}$|^\d{13}$/.test(d)) {
+      error.textContent = '숫자 10자리(사업자) 또는 13자리(주민)를 입력하세요.';
+      error.hidden = false;
+      input.focus();
+      return false;
+    }
+    return true;
+  };
+  const form = h('form', { class: 'prompt-form', onsubmit: (e) => { e.preventDefault(); if (submit()) api.close('ok'); } },
+    h('label', { class: 'field-label' }, `${wrong ? '번호가 맞지 않습니다. 다시 입력하세요.\n' : ''}"${file.name}"\n${hint || '사업자등록번호(10자리) 또는 주민등록번호(13자리)를 입력하세요.'}`),
+    input, error,
+    h('label', { class: 'inline' }, remember, '이 기기에 기억하기 (사업자등록번호만)'),
+    h('p', { class: 'muted small' }, '메일을 이 기기 안에서 풉니다. 번호와 세금계산서는 어디에도 전송되지 않습니다.'));
+  const v = await showSheet({
+    title: '국세청 보안메일 열기',
+    content: form,
+    actions: [{ label: '취소', value: null }, { label: '열기', primary: true, value: 'ok', onClick: submit }],
+    onOpen: (o) => { api = o; setTimeout(() => input.focus(), 50); },
+  });
+  if (v !== 'ok') return null;
+  writePref('taxRemember', remember.checked);
+  return { value: input.value.replace(/\D/g, ''), remember: remember.checked };
+}
 
 /** Opens a Hometax secure mail (.html) or a tax invoice XML; null if cancelled. */
 async function openTaxInvoiceFile(file, bytes) {
   const { openTaxInvoice } = await import('./taxinvoice/index.js');
   const { loadFont } = await import('./hwp/browser.js');
-  let triedRemembered = false;
+  // Numbers to try before asking: this session's, then the one kept on this device.
+  const candidates = [...new Set([lastTaxPassword, savedTaxNumber()].filter(Boolean))];
   let last = null;
+  let typed = null;
   const askPassword = async (hint, wrong) => {
-    if (lastTaxPassword && !triedRemembered) {
-      triedRemembered = true;
-      last = lastTaxPassword;
+    if (candidates.length) {
+      last = candidates.shift();
       return last;
     }
-    // A wrong remembered number is not the user's mistake: ask without saying so.
-    const typedWrong = wrong && last !== lastTaxPassword;
-    const pw = await promptDialog({
-      title: '국세청 보안메일 열기',
-      label: `${typedWrong ? '번호가 맞지 않습니다. 다시 입력하세요.\n' : ''}"${file.name}"\n${hint || '사업자등록번호(10자리) 또는 주민등록번호(13자리)를 입력하세요.'}`,
-      type: 'text', inputmode: 'numeric', ok: '열기',
-      help: '메일을 이 기기 안에서 풉니다. 번호와 세금계산서는 어디에도 전송되지 않습니다.',
-      validate: (v) => (/^\d{10}$|^\d{13}$/.test(v.replace(/\D/g, '')) ? null : '숫자 10자리(사업자) 또는 13자리(주민)를 입력하세요.'),
-    });
-    last = pw == null ? null : pw.replace(/\D/g, '');
+    // A remembered number that does not fit is not the user's mistake: ask without saying so.
+    typed = await askTaxNumber(file, hint, wrong && typed != null);
+    last = typed?.value ?? null;
     return last;
   };
   const out = await openTaxInvoice(bytes, file.name || 'invoice', askPassword, { loadFont });
-  if (out && last) lastTaxPassword = last; // remembered only once it has opened a mail
+  if (out && last) {
+    lastTaxPassword = last; // only once it has opened a mail
+    if (typed?.remember && last.length === 10) writePref('taxBizNo', last);
+    else if (typed && !typed.remember && savedTaxNumber() === last) writePref('taxBizNo', null);
+  }
   return out;
+}
+
+/** Removes characters and features a mail page must not have in the app: scripts, frames, remote images, links. */
+function safeMailFragment(html) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  doc.querySelectorAll('script, iframe, frame, object, embed, link, meta, base, form, input, button, textarea, select').forEach((el) => el.remove());
+  doc.querySelectorAll('img').forEach((img) => { if (!/^data:image\//i.test(img.getAttribute('src') || '')) img.remove(); });
+  for (const el of doc.querySelectorAll('*')) {
+    for (const a of [...el.attributes]) {
+      const n = a.name.toLowerCase();
+      if (n.startsWith('on') || n === 'href' || n === 'action' || n === 'formaction' || n === 'srcset' || n === 'background'
+        || (n === 'src' && !/^data:image\//i.test(a.value)) || (n === 'style' && /url\s*\(/i.test(a.value))) el.removeAttribute(a.name);
+    }
+  }
+  doc.querySelectorAll('style').forEach((st) => { st.textContent = st.textContent.replace(/@import[^;]*;|url\s*\([^)]*\)/gi, ''); });
+  return [...doc.head.querySelectorAll('style'), ...doc.body.childNodes];
+}
+
+/** Shows the invoice page that came in the secure mail, as Hometax drew it. */
+async function showMailOriginal(src) {
+  const info = state.taxMail.get(src);
+  if (!info?.body) return;
+  const host = h('div', { class: 'mail-original' });
+  const root = host.attachShadow({ mode: 'open' });
+  const page = document.createElement('div');
+  page.style.cssText = 'width:max-content;background:#fff;color:#000;transform-origin:0 0;';
+  page.append(...safeMailFragment(info.body));
+  root.append(page);
+  await showSheet({
+    title: '메일 원본 화면',
+    className: 'wide',
+    content: h('div', {}, h('p', { class: 'muted small' }, '홈택스가 보낸 메일 본문입니다(스크립트·바깥 그림·링크는 막음). 법적 원본은 XML이고, 앱의 PDF는 XML을 따릅니다.'), host),
+    actions: [{ label: '닫기', primary: true }],
+    onOpen: () => requestAnimationFrame(() => {
+      const w = page.scrollWidth || 1;
+      const k = Math.min(1, host.clientWidth / w);
+      page.style.transform = `scale(${k})`;
+      host.style.height = `${Math.ceil(page.scrollHeight * k)}px`;
+    }),
+  });
 }
 
 const hwpSignature = (b) => b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0 && new TextDecoder('latin1').decode(b.subarray(0, Math.min(b.length, 65536))).includes('HWP Document File');
@@ -346,6 +420,7 @@ function resetDocument() {
   state.sensitive = false;
   state.hwp = null;
   state.taxXml = [];
+  state.taxMail = new Map();
 }
 
 async function openFile(file) {
@@ -360,12 +435,15 @@ async function openFile(file) {
       state.sensitive = !!read.hadPassword;
       state.pages = await loadSource(read.bytes, state.fileName);
       if (read.hwp) state.hwp = { ...read.hwp, values: new Map(), dirty: false, form: null };
-      if (read.taxInvoice) state.taxXml = [...read.taxInvoice.xmlFiles];
+      if (read.taxInvoice) {
+        state.taxXml = [...read.taxInvoice.xmlFiles];
+        if (read.taxInvoice.mailBody) state.taxMail.set(0, { body: read.taxInvoice.mailBody });
+      }
       resetHistory();
       afterOpen();
     });
     if (read.converted) hwpNotice(read);
-    else if (read.taxInvoice) taxNotice(read.taxInvoice);
+    else if (read.taxInvoice) taxNotice(read.taxInvoice, 0);
     else if (read.hadPassword) toast('비밀번호를 해제했습니다. 보안을 위해 이 문서는 자동 저장하지 않습니다.', { duration: 5000 });
     else if (read.encrypted) toast('편집 제한이 걸린 PDF를 열었습니다. 저장하면 제한이 풀린 파일이 됩니다.', { duration: 5000 });
     if (state.sensitive) await store.clearSession().catch(() => {});
@@ -379,7 +457,7 @@ async function openFile(file) {
   }
 }
 
-function taxNotice({ invoice: inv, differences }) {
+function taxNotice({ invoice: inv, differences, mailBody }, src) {
   const won = (v) => (v == null ? '' : `${Number(v).toLocaleString('ko-KR')}원`);
   const lines = [
     `${inv.supplier?.name || ''} → ${inv.buyer?.name || ''}`,
@@ -396,7 +474,10 @@ function taxNotice({ invoice: inv, differences }) {
   showSheet({
     title: differences.length ? '세금계산서를 열었습니다 · 확인 필요' : '세금계산서를 열었습니다',
     content: h('p', { class: 'dialog-text' }, lines.join('\n')),
-    actions: [{ label: '확인', primary: true }],
+    actions: [
+      ...(mailBody ? [{ label: '메일 원본 화면', onClick: () => { setTimeout(() => showMailOriginal(src), 350); } }] : []),
+      { label: '확인', primary: true },
+    ],
   });
 }
 
@@ -684,14 +765,17 @@ async function appendFile(file) {
       const at = state.current + 1;
       state.pages.splice(at, 0, ...pages);
       if (read.hadPassword) state.sensitive = true;
-      if (read.taxInvoice) state.taxXml.push(...read.taxInvoice.xmlFiles);
+      if (read.taxInvoice) {
+        state.taxXml.push(...read.taxInvoice.xmlFiles);
+        if (read.taxInvoice.mailBody) state.taxMail.set(pages[0].src, { body: read.taxInvoice.mailBody });
+      }
       commit();
       rebuild();
       scrollToPage(at);
       toast(`${file.name}의 ${pages.length}쪽을 추가했습니다.`);
     });
     if (read.converted && read.warnings.length) hwpNotice(read);
-    if (read.taxInvoice?.differences.length) taxNotice(read.taxInvoice);
+    if (read.taxInvoice?.differences.length) taxNotice(read.taxInvoice, state.sources.length - 1);
     if (state.sensitive) store.clearSession().catch(() => {});
     else store.saveSources(state.sources).catch((err) => console.warn('autosave', err));
   } catch (err) {
@@ -724,6 +808,7 @@ function scheduleAutosave(delay = 800) {
       formTouched: [...state.formTouched],
       hwpValues: state.hwp ? [...state.hwp.values.values()] : null,
       taxXml: state.taxXml,
+      taxMail: [...state.taxMail],
       hwpDirty: !!state.hwp?.dirty,
       dirty: isDirty(),
     }).catch((err) => console.warn('autosave', err));
@@ -774,6 +859,7 @@ async function restoreSession(session) {
       state.pages = session.state.pages;
       if (session.hwp && session.state.hwpValues) await restoreHwp(session.hwp, session.state);
       state.taxXml = session.state.taxXml || [];
+      state.taxMail = new Map(session.state.taxMail || []);
       state.formTouched = new Set(session.state.formTouched || []);
       state.formDirty = state.formTouched.size > 0;
       resetHistory();
@@ -2527,6 +2613,9 @@ function setPencilOnly(on) {
 
 async function openMenu() {
   const has = state.pages.length > 0;
+  const mailSrc = currentPage()?.src;
+  const hasMail = has && state.taxMail.has(mailSrc);
+  const savedNo = savedTaxNumber();
   const item = (ic, title, value, { sub, disabled, toggle } = {}) => h('button', { class: 'menu-item', 'data-value': value, disabled: disabled || null },
     icon(ic), h('span', { class: 'menu-text' }, h('strong', {}, title), sub ? h('span', { class: 'muted small' }, sub) : null),
     toggle != null ? h('span', { class: `switch ${toggle ? 'on' : ''}`, 'aria-hidden': 'true' }) : null);
@@ -2536,9 +2625,11 @@ async function openMenu() {
     item('share', '저장 · 공유', 'save', { disabled: !has }),
     item('ocr', '문자 인식 (OCR) – 이 페이지', 'ocr', { disabled: !has, sub: '스캔·사진 PDF의 글자를 검색 가능하게' }),
     item('ocr', '문자 인식 (OCR) – 모든 페이지', 'ocr-all', { disabled: !has }),
+    hasMail ? item('info', '세금계산서 메일 원본 화면', 'mail', { sub: '이 쪽 세금계산서를 홈택스 메일 그대로 보기' }) : null,
     item('library', '서명·도장 보관함', 'library'),
     item('pen', '펜슬로만 그리기', 'pencil', { sub: '켜면 손가락은 화면 이동, Apple Pencil은 그리기', toggle: state.pencilOnly }),
     item('closeDoc', '문서 닫기', 'close', { disabled: !has, sub: '이 기기에 보관된 작업도 지웁니다' }),
+    savedNo ? item('lock', '기억한 사업자등록번호 지우기', 'forget-no', { sub: `${savedNo.replace(/^(\d{3})(\d{2})(\d{5})$/, '$1-$2-$3')} · 세금계산서 보안메일용` }) : null,
     item('info', '이 앱에 대하여', 'about'),
   );
   const v = await showSheet({
@@ -2556,6 +2647,8 @@ async function openMenu() {
     case 'pencil': setPencilOnly(!state.pencilOnly); toast(state.pencilOnly ? '펜슬로만 그리기: 켬 (손가락은 화면 이동)' : '펜슬로만 그리기: 끔 (손가락으로도 그리기)'); break;
     case 'close': closeDocument(); break;
     case 'about': showAbout(); break;
+    case 'mail': showMailOriginal(mailSrc); break;
+    case 'forget-no': writePref('taxBizNo', null); lastTaxPassword = null; toast('기억한 사업자등록번호를 지웠습니다.'); break;
   }
 }
 
@@ -2575,7 +2668,7 @@ function showAbout() {
         h('li', {}, '전자서명(인증서)이 들어 있던 PDF는 편집하면 그 인증이 더 이상 유효하지 않습니다.'),
         h('li', {}, '비밀번호로 열었던 PDF를 저장하면 비밀번호가 없는 파일이 됩니다.'),
         h('li', {}, '한글(HWP) 문서는 이 기기에서 PDF로 변환해 엽니다. 원본 글꼴 대신 나눔명조·나눔고딕을 쓰므로 글자 모양과 줄 안 간격이 조금 다를 수 있습니다. 결과는 PDF로 저장됩니다. 양식의 표 칸은 [편집 → 한글 칸]으로 채워 한글(HWP) 파일로도 저장할 수 있습니다 (오픈소스 kordoc, MIT 라이선스로 원본 서식을 그대로 둔 채 칸의 글자만 바꿉니다). 개방형 문서(HWPX)와 암호·배포용 문서는 열 수 없습니다.'),
-        h('li', {}, '국세청 전자세금계산서: 홈택스 보안메일(.html)은 사업자등록번호로 이 기기에서 풀고, 표준 XML(법적 원본)을 세금계산서 서식 PDF로 보여 줍니다. 홈택스 서버에 접속하지 않습니다. 전자서명의 진위는 홈택스에서 승인번호로 확인하세요. 저장 메뉴의 [원본 XML 저장]으로 원본을 보관할 수 있습니다.'),
+        h('li', {}, '국세청 전자세금계산서: 홈택스 보안메일(.html)은 사업자등록번호로 이 기기에서 풀고(SEED·AES), 표준 XML(법적 원본)을 세금계산서 서식 PDF로 보여 줍니다. 메일 원본 화면도 볼 수 있으며, 홈택스 서버에는 접속하지 않습니다. 사업자등록번호는 [이 기기에 기억하기]를 켰을 때만 이 기기에 저장됩니다. 전자서명의 진위는 홈택스에서 승인번호로 확인하세요. 저장 메뉴의 [원본 XML 저장]으로 원본을 보관할 수 있습니다.'),
       ),
       h('p', { class: 'muted small' }, 'PDF.js · pdf-lib · qpdf · Tesseract.js · 나눔고딕/나눔명조(SIL OFL)를 사용합니다.'),
       h('p', { class: 'muted small' }, '본 제품은 한글과컴퓨터의 한/글 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다.'),

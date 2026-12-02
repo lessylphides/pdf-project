@@ -461,18 +461,30 @@ try {
       await page.waitForSelector('.sheet-wrap.open h2:has-text("국세청 보안메일 열기")');
     }
     await sheetOpen();
-    await page.locator('.sheet-wrap.open input').fill('111-11-11111');
+    await page.locator('.sheet-wrap.open input.field').fill('111-11-11111');
     await sheetButton('열기').click();
     await page.waitForSelector('.sheet-wrap.open .field-label:has-text("맞지 않습니다")', { timeout: 30_000 });
     check(true, '틀린 사업자번호는 다시 물어봄');
     await sheetOpen();
-    await page.locator('.sheet-wrap.open input').fill('123-45-67890');
+    check(await page.locator('.sheet-wrap.open input[type=checkbox]').isChecked(), '"이 기기에 기억하기" 기본 켜짐');
+    await page.locator('.sheet-wrap.open input.field').fill('123-45-67890');
     await sheetButton('열기').click();
     await page.waitForSelector('.sheet-wrap.open h2:has-text("세금계산서를 열었습니다")', { timeout: 60_000 });
     const notice = await page.locator('.sheet-wrap.open .dialog-text').textContent();
     await shot('15-phone-taxinvoice-notice');
     check(notice.includes('공급자 종목: 커피원두 (메일 화면: 식품)'), '메일 화면과 원본 XML이 다른 칸을 알려 줌');
-    await sheetButton('확인').click();
+    await sheetButton('메일 원본 화면').click();
+    await page.waitForSelector('.sheet-wrap.open h2:has-text("메일 원본 화면")');
+    await page.waitForTimeout(500);
+    const shown = await page.evaluate(() => {
+      const host = document.querySelector('.sheet-wrap.open .mail-original');
+      const r = host?.shadowRoot;
+      return r ? { text: r.textContent, imgs: r.querySelectorAll('img').length, scripts: r.querySelectorAll('script').length, height: host.clientHeight } : null;
+    });
+    check(shown && shown.text.includes('테스트상사') && shown.text.includes('식품') && !shown.imgs && !shown.scripts && shown.height > 50, '메일 원본 화면 (스크립트·그림 없이)');
+    await shot('17-phone-taxinvoice-mail');
+    await page.locator('.sheet-wrap.open .sheet-actions button:has-text("닫기")').click();
+    await page.waitForTimeout(400);
     await page.waitForSelector('.page-canvas');
     check((await page.locator('#doc-title').textContent()).startsWith('전자세금계산서_202611150000000012345678'), '파일 이름에 승인번호');
     await page.locator('#btn-search').click();
@@ -480,7 +492,7 @@ try {
     check(await until(() => document.getElementById('search-count').textContent === '1 / 1'), '세금계산서 글자 검색');
     await page.locator('#search-close').click();
     await shot('16-phone-taxinvoice');
-    check(remote === 0, '홈택스 서버에 아무 요청도 보내지 않음');
+    check(remote === 0, '홈택스 서버에 아무 요청도 보내지 않음 (메일 원본 화면 포함)');
     // A second invoice (plain XML) added to the same PDF.
     await page.setInputFiles('#file-append', { name: '202611200000000087654321.xml', mimeType: 'text/xml', buffer: Buffer.from(xml2) });
     await page.waitForFunction(() => window.__pdfEditor.state.pages.length === 2, null, { timeout: 30_000 }).catch(() => {});
@@ -500,6 +512,18 @@ try {
     const t1 = tiText[0].text.replace(/\s+/g, ''), t2 = tiText[1]?.text.replace(/\s+/g, '') || '';
     check(t1.includes('테스트상사') && t1.includes('275,000') && t1.includes('123-45-67890') && t1.includes('11월납품분&배송비포함'), 'PDF 1쪽: 공급자·합계·등록번호·비고');
     check(t2.includes('두번째품목시럽') && t2.includes('44,000'), 'PDF 2쪽: 두 번째 세금계산서');
+    // The number was remembered: another secure mail opens without asking.
+    const xml3 = makeTaxInvoiceXml({ issueId: '202611250000000011112222', item: '세번째 품목', supply: 10000, tax: 1000 });
+    await page.setInputFiles('#file-append', { name: 'NTS_eTaxInvoice (1).html', mimeType: 'text/html', buffer: Buffer.from(makeSecureMail(xml3, FIXTURE_PASSWORD, '202611250000000011112222.xml')) });
+    await page.waitForFunction(() => window.__pdfEditor.state.pages.length === 3 || !!document.querySelector('.sheet-wrap.open input.field'), null, { timeout: 30_000 }).catch(() => {});
+    check((await app()).pages.length === 3, '기억한 사업자번호로 다음 보안메일은 묻지 않고 열림');
+    await page.waitForSelector('.sheet-wrap.open h2:has-text("세금계산서를 열었습니다")', { timeout: 10_000 });
+    await sheetOpen();
+    await sheetButton('확인').click();
+    await page.waitForTimeout(400);
+    await page.locator('#btn-menu').click();
+    await page.locator('.menu-item[data-value="forget-no"]').click();
+    check(await page.evaluate(() => localStorage.getItem('pdfedit.taxBizNo')) === 'null', '기억한 번호 지우기');
     page.off('request', onReq);
   }
 

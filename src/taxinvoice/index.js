@@ -25,7 +25,7 @@ export function taxInvoiceKind(bytes) {
  * @param {string} name file name
  * @param {(hint: string, wrong: boolean) => Promise<string|null>} askPassword null = cancelled
  * @param env { loadFont }
- * @returns {Promise<null | { pdf, invoice, xmlFiles: {name, bytes}[], differences: string[] }>}
+ * @returns {Promise<null | { pdf, invoice, xmlFiles: {name, bytes}[], mailBody: string|null, differences: string[] }>}
  */
 export async function openTaxInvoice(bytes, name, askPassword, env) {
   const kind = taxInvoiceKind(bytes);
@@ -40,7 +40,7 @@ export async function openTaxInvoice(bytes, name, askPassword, env) {
     while (!opened) {
       const pw = await askPassword(hint, wrong);
       if (pw == null) return null;
-      opened = openSecureMail(html, pw);
+      opened = await openSecureMail(html, pw);
       wrong = !opened;
     }
     body = opened.body;
@@ -53,7 +53,7 @@ export async function openTaxInvoice(bytes, name, askPassword, env) {
   }
   const invoice = parseTaxInvoice(xmlFiles[0].bytes);
   const pdf = await renderTaxInvoice(invoice, env);
-  return { pdf, invoice, xmlFiles, differences: body ? compareWithMail(invoice, body) : [] };
+  return { pdf, invoice, xmlFiles, mailBody: body, differences: body ? compareWithMail(invoice, body) : [] };
 }
 
 const norm = (s) => String(s ?? '').replace(/[^\p{L}\p{N}]/gu, '');

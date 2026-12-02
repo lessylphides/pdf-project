@@ -28,9 +28,12 @@ check(['', 'a', 'x'.repeat(64), '1234567890'].every((s) => hex(md5(new TextEncod
 
 const xml = makeTaxInvoiceXml();
 const mail = makeSecureMail(xml);
-check(openSecureMail(mail, '0000000000') === null, '틀린 번호는 거부');
-const opened = openSecureMail(mail, '123-45-67890');
+check((await openSecureMail(mail, '0000000000')) === null, '틀린 번호는 거부');
+const opened = await openSecureMail(mail, '123-45-67890');
 check(new TextDecoder().decode(opened.attachments[0].bytes) === xml, '보안메일에서 원본 XML을 그대로 꺼냄');
+const aes = await openSecureMail(makeSecureMail(xml, FIXTURE_PASSWORD, 'a.xml', { algorithm: 'AES' }), FIXTURE_PASSWORD);
+check(aes?.algorithm === 'AES' && new TextDecoder().decode(aes.attachments[0].bytes) === xml, 'AES 방식 보안메일도 열림');
+check((await openSecureMail(makeSecureMail(xml, FIXTURE_PASSWORD, 'a.xml', { algorithm: 'AES' }), '0000000000')) === null, 'AES: 틀린 번호는 거부');
 const env = { loadFont: async (key) => readFileSync(require.resolve(FONT_FILES[key])) };
 const out = await openTaxInvoice(new TextEncoder().encode(mail), 'mail.html', async () => FIXTURE_PASSWORD, env);
 check(out.invoice.grandTotal === 275000 && out.invoice.supplier.name === '테스트상사', 'XML 읽기: 합계·공급자');
