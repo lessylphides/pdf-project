@@ -3125,7 +3125,27 @@ showRestoreCard();
 receiveSharedFiles();
 
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
-  navigator.serviceWorker.register('./sw.js').catch((err) => console.warn('service worker', err));
+  // Check for a new version whenever the app is opened or comes back to the
+  // front, past the browser's HTTP cache (GitHub Pages lets it keep files for
+  // 10 minutes).
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
+    const check = () => reg.update().catch(() => {});
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') check(); });
+    window.addEventListener('online', check);
+  }).catch((err) => console.warn('service worker', err));
+  // A new version took over: reload right away when nothing unsaved is open,
+  // otherwise offer it (the edits are autosaved, but the user decides).
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloading) return; // first install: this page is already current
+    if (!state.pages.length || !isDirty()) {
+      reloading = true;
+      window.location.reload();
+    } else {
+      toast('새 버전이 있습니다. 작업은 자동 저장되어 있습니다.', { duration: 15000, action: { label: '새로고침', onClick: () => { reloading = true; scheduleAutosave(0); setTimeout(() => window.location.reload(), 300); } } });
+    }
+  });
 }
 
 if (import.meta.env.DEV || new URLSearchParams(location.search).has('debug')) {
