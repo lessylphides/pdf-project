@@ -6,6 +6,6 @@
   "dependencies": {
     "buffer": "6.0.3",
     "fflate": "0.8.3",
-    "kordoc": "4.25.33"
+    "kordoc": "4.25.51"
   }
 }
