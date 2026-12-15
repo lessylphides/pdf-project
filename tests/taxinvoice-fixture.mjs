@@ -108,3 +108,38 @@ export function makeSecureMail(xml, password = FIXTURE_PASSWORD, name = '2026111
 </body></html>
 `;
 }
+
+// ---------------------------------------------------------------------------
+// A secure mail made like the UnisignWeb module's (e.g. Naver's e-tax
+// invoices): the XML says UTF-8 but its Korean text is EUC-KR, as in the
+// real mails.
+// ---------------------------------------------------------------------------
+
+import { UNISIGN_IV, unisignKey } from '../src/taxinvoice/unisignmail.js';
+
+const hex = (h) => Buffer.from(h, 'hex');
+// EUC-KR bytes of 테스트광고, 샘플카페, 광고비
+const EUCKR = { supplier: hex('c5d7bdbac6aeb1a4b0ed'), buyer: hex('bbf9c7c3c4abc6e4'), item: hex('b1a4b0edbaf1') };
+
+export function makeEucKrInvoiceXml() {
+  const parts = [
+    '<?xml version="1.0" encoding="UTF-8"?><TaxInvoice xmlns="urn:kr:or:kec:standard:Tax:ReusableAggregateBusinessInformationEntitySchemaModule:1:0">',
+    '<ExchangedDocument><IssueDateTime>20261130150000</IssueDateTime></ExchangedDocument>',
+    '<TaxInvoiceDocument><IssueID>202611304200000099990001</IssueID><TypeCode>0101</TypeCode><IssueDateTime>20261130</IssueDateTime><PurposeCode>01</PurposeCode></TaxInvoiceDocument>',
+    '<TaxInvoiceTradeSettlement><InvoicerParty><ID>2208162517</ID><NameText>', EUCKR.supplier, '</NameText></InvoicerParty>',
+    '<InvoiceeParty><ID>1234567890</ID><NameText>', EUCKR.buyer, '</NameText></InvoiceeParty>',
+    '<SpecifiedMonetarySummation><ChargeTotalAmount>100000</ChargeTotalAmount><TaxTotalAmount>10000</TaxTotalAmount><GrandTotalAmount>110000</GrandTotalAmount></SpecifiedMonetarySummation></TaxInvoiceTradeSettlement>',
+    '<TaxInvoiceTradeLineItem><SequenceNumeric>1</SequenceNumeric><InvoiceAmount>100000</InvoiceAmount><NameText>', EUCKR.item, '</NameText><TotalTax><CalculatedAmount>10000</CalculatedAmount></TotalTax></TaxInvoiceTradeLineItem></TaxInvoice>',
+  ];
+  return new Uint8Array(Buffer.concat(parts.map((p) => (typeof p === 'string' ? Buffer.from(p) : p))));
+}
+
+export function makeUnisignMail(xmlBytes, number = FIXTURE_PASSWORD) {
+  const data = Buffer.from(seedCbcEncrypt(unisignKey(number), UNISIGN_IV, xmlBytes)).toString('base64');
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title></title>
+<script type="text/javascript">function init(){ var tax = document.getElementById('tax_encripted').innerHTML;
+unisign.SecureMail_Corporation('seed', tax, 0, function(data){ getTax(data); }); }</script></head>
+<body onload="javascript:init();"><script src="https://example.invalid/unisignweb/js/unisignwebclient.js"></script>
+<span id="tax_encripted" style="display: none">${data}</span><div id="taxDiv" style="display:none"></div></body></html>
+`;
+}

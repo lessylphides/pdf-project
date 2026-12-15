@@ -4,7 +4,7 @@
 import { PDFDocument, rgb } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import { retainGlyphs } from '../sfnt.js';
-import { AMENDMENT, PAYMENT, formatAmount, formatDate, formatId, formatIssueId, hasTax, titleOf } from './parse.js';
+import { AMENDMENT, PAYMENT, formatAmount, formatDate, formatId, formatIssueId, hasTax, signerName, titleOf } from './parse.js';
 
 const A4 = [595.28, 841.89];
 const M = 28; // page margin
@@ -246,7 +246,10 @@ class Layout {
     const { inv, W } = this;
     const lines = [];
     if (inv.issuedAt) lines.push(`국세청 전송 ${formatDate(inv.issuedAt)} ${inv.issuedAt.slice(8, 10)}:${inv.issuedAt.slice(10, 12)}:${inv.issuedAt.slice(12, 14)}`);
-    if (inv.signature) lines.push(`전자서명 포함 (${signerName(inv.signature.subject)}) · 진위는 홈택스 전자세금계산서 조회에서 승인번호로 확인하세요.`);
+    if (inv.signature) {
+      const who = signerName(inv.signature.subject);
+      lines.push(`전자서명 포함${who ? ` (${who})` : ''} · 진위는 홈택스 전자세금계산서 조회에서 승인번호로 확인하세요.`);
+    }
     lines.push('이 PDF는 보기·인쇄용 사본입니다. 법적 원본은 함께 받은 XML 파일입니다.');
     for (const l of lines) {
       this.text(l, M, this.y, W, 12, { size: 7.5, color: GRAY, align: 'left', pad: 0 });
@@ -255,11 +258,6 @@ class Layout {
   }
 }
 
-function signerName(subject) {
-  const cn = /CN=([^,]+)/.exec(subject || '')?.[1]?.trim() || '';
-  if (/esero\.go\.kr|hometax/i.test(cn) || /OU=NTS/.test(subject || '')) return '국세청';
-  return cn || '서명자 미상';
-}
 
 /** Splits text into at most `max` lines that fit `width`; the last line takes the rest. */
 function wrap(str, font, size, width, max) {

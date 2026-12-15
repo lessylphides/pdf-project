@@ -524,6 +524,24 @@ try {
     await page.locator('#btn-menu').click();
     await page.locator('.menu-item[data-value="forget-no"]').click();
     check(await page.evaluate(() => localStorage.getItem('pdfedit.taxBizNo')) === 'null', '기억한 번호 지우기');
+    // A secure mail made with the UnisignWeb module (e.g. Naver), EUC-KR XML inside.
+    const { makeEucKrInvoiceXml, makeUnisignMail } = await import('./taxinvoice-fixture.mjs');
+    await page.setInputFiles('#file-append', { name: '202611304200000099990001.html', mimeType: 'text/html', buffer: Buffer.from(makeUnisignMail(makeEucKrInvoiceXml())) });
+    const ask = await Promise.race([
+      page.waitForSelector('.sheet-wrap.open input.field', { timeout: 30_000 }).then(() => 'ask'),
+      page.waitForFunction(() => window.__pdfEditor.state.pages.length === 4, null, { timeout: 30_000 }).then(() => 'opened'),
+    ]);
+    if (ask === 'ask') {
+      await sheetOpen();
+      await page.locator('.sheet-wrap.open input.field').fill('123-45-67890');
+      await sheetButton('열기').click();
+      await page.waitForFunction(() => window.__pdfEditor.state.pages.length === 4, null, { timeout: 30_000 }).catch(() => {});
+    }
+    check((await app()).pages.length === 4, '네이버(UnisignWeb) 방식 보안메일 열림');
+    await page.locator('#btn-search').click();
+    await page.locator('#search-input').fill('테스트광고');
+    check(await until(() => document.getElementById('search-count').textContent === '1 / 1'), 'EUC-KR XML의 한글이 PDF에 바르게 들어감');
+    await page.locator('#search-close').click();
     page.off('request', onReq);
   }
 

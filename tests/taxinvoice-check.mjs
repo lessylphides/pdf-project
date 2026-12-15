@@ -8,7 +8,8 @@ import { seedCbcEncrypt, seedCbcDecrypt } from '../src/taxinvoice/seed.js';
 import { md5, openSecureMail } from '../src/taxinvoice/securemail.js';
 import { openTaxInvoice } from '../src/taxinvoice/index.js';
 import { FONT_FILES } from '../src/hwp/fonts.js';
-import { FIXTURE_PASSWORD, makeSecureMail, makeTaxInvoiceXml } from './taxinvoice-fixture.mjs';
+import { FIXTURE_PASSWORD, makeEucKrInvoiceXml, makeSecureMail, makeTaxInvoiceXml, makeUnisignMail } from './taxinvoice-fixture.mjs';
+import { openUnisignMail } from '../src/taxinvoice/unisignmail.js';
 
 const require = createRequire(import.meta.url);
 let failures = 0;
@@ -42,6 +43,15 @@ const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
 const doc = await pdfjs.getDocument({ data: out.pdf.slice() }).promise;
 const text = (await (await doc.getPage(1)).getTextContent()).items.map((i) => i.str).join('').replace(/\s+/g, '');
 check(text.includes('전자세금계산서') && text.includes('20261115-00000000-12345678') && text.includes('275,000') && text.includes('이금액을(영수)함'), 'PDF: 제목·승인번호·합계·영수 표시가 실제 글자로');
+
+// UnisignWeb secure mail (e.g. Naver), XML text in EUC-KR.
+const euc = makeEucKrInvoiceXml();
+const uniMail = makeUnisignMail(euc);
+check(openUnisignMail(uniMail, '0000000000') === null, 'UnisignWeb(네이버 방식) 메일: 틀린 번호는 거부');
+check(Buffer.compare(Buffer.from(openUnisignMail(uniMail, '123-45-67890').xml), Buffer.from(euc)) === 0, 'UnisignWeb 메일: 원본 XML을 그대로 꺼냄 (하이픈 넣어도 됨)');
+const uni = await openTaxInvoice(new TextEncoder().encode(uniMail), '네이버.html', async () => FIXTURE_PASSWORD, env);
+check(uni.invoice.supplier.name === '테스트광고' && uni.invoice.buyer.name === '샘플카페' && uni.invoice.items[0].name === '광고비', 'UTF-8이라 적힌 EUC-KR XML도 한글이 바르게 읽힘');
+check(uni.xmlFiles[0].name === '네이버.xml' && uni.mailBody === null && uni.differences.length === 0, 'UnisignWeb 메일: 원본 XML 이름·메일 화면 없음');
 
 if (failures) { console.log(`\n✗ 전자세금계산서 점검 실패 ${failures}건`); process.exit(1); }
 console.log('\n✓ 전자세금계산서 점검 통과');
