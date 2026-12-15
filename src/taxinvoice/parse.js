@@ -63,11 +63,26 @@ function party(el) {
 }
 
 /**
+ * XML bytes as text. Some issuers declare UTF-8 but store the text in
+ * EUC-KR (CP949), e.g. Naver's e-tax invoices; such files are read as EUC-KR.
+ */
+export function decodeXml(bytes) {
+  const declared = /encoding=["']([\w-]+)["']/i.exec(new TextDecoder('latin1').decode(bytes.subarray(0, 200)))?.[1]?.toLowerCase();
+  const korean = declared && /euc-?kr|cp949|ks_c_5601|x-windows-949/.test(declared);
+  if (!korean) {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\ufeff/, '');
+    } catch { /* not UTF-8: fall through */ }
+  }
+  return new TextDecoder('euc-kr').decode(bytes).replace(/^\ufeff/, '');
+}
+
+/**
  * @param {Uint8Array|string} xml
  * @returns invoice object (see fields below)
  */
 export function parseTaxInvoice(xml) {
-  const text = typeof xml === 'string' ? xml : new TextDecoder().decode(xml).replace(/^﻿/, '');
+  const text = typeof xml === 'string' ? xml : decodeXml(xml);
   const root = parseXml(text);
   if (!root || root.name !== 'TaxInvoice') throw new TaxInvoiceError('국세청 표준 전자세금계산서 XML이 아닙니다.');
   const doc = child(root, 'TaxInvoiceDocument');
@@ -103,10 +118,56 @@ export function parseTaxInvoice(xml) {
       note: txt(it, 'DescriptionText'),
     })).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0)),
     signature: sig ? {
-      subject: txt(sig, 'KeyInfo', 'X509Data', 'X509SubjectName'),
+      subject: txt(sig, 'KeyInfo', 'X509Data', 'X509SubjectName')
+        || certSubject(txt(sig, 'KeyInfo', 'X509Data', 'X509Certificate')),
       algorithm: child(sig, 'SignedInfo', 'SignatureMethod')?.attrs.Algorithm || '',
     } : null,
   };
+}
+
+/** One DER element at `at`: { tag, start (of contents), end }. */
+function derAt(der, at) {
+  const tag = der[at];
+  let len = der[at + 1], start = at + 2;
+  if (len & 0x80) {
+    const n = len & 0x7f;
+    len = 0;
+    for (let k = 0; k < n; k++) len = len * 256 + der[start++];
+  }
+  return { tag, start, end: start + len };
+}
+
+/** "CN=…" of the subject of a base64 DER X.509 certificate, or ''. */
+function certSubject(b64) {
+  if (!b64) return '';
+  try {
+    const der = Uint8Array.from(atob(b64.replace(/\s+/g, '')), (c) => c.charCodeAt(0));
+    const cert = derAt(der, 0);
+    const tbs = derAt(der, cert.start);
+    // TBSCertificate: [0] version (optional), serialNumber, signature, issuer, validity, subject
+    let at = tbs.start;
+    if (der[at] === 0xa0) at = derAt(der, at).end;
+    for (let skip = 0; skip < 4; skip++) at = derAt(der, at).end;
+    const subject = derAt(der, at);
+    let name = '';
+    for (let i = subject.start; i + 6 < subject.end; i++) {
+      if (der[i] !== 0x06 || der[i + 1] !== 0x03 || der[i + 2] !== 0x55 || der[i + 3] !== 0x04 || der[i + 4] !== 0x03) continue;
+      const v = derAt(der, i + 5);
+      const bytes = der.subarray(v.start, v.end);
+      if (v.tag === 0x1e) name = String.fromCharCode(...Array.from({ length: bytes.length >> 1 }, (_, k) => (bytes[2 * k] << 8) | bytes[2 * k + 1]));
+      else name = new TextDecoder(v.tag === 0x0c ? 'utf-8' : 'latin1').decode(bytes);
+    }
+    return name ? `CN=${name}` : '';
+  } catch {
+    return '';
+  }
+}
+
+/** Who signed the invoice: '국세청' for the National Tax Service's server certificate, else the certificate name. */
+export function signerName(subject) {
+  const cn = /CN=([^,]+)/.exec(subject || '')?.[1]?.trim() || '';
+  if (/esero\.go\.kr|hometax/i.test(cn) || /OU=NTS/.test(subject || '')) return '국세청';
+  return cn;
 }
 
 // ---------------------------------------------------------------------------

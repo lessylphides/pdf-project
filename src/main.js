@@ -457,15 +457,17 @@ async function openFile(file) {
   }
 }
 
-function taxNotice({ invoice: inv, differences, mailBody }, src) {
+function taxNotice({ invoice: inv, differences, mailBody, signer }, src) {
   const won = (v) => (v == null ? '' : `${Number(v).toLocaleString('ko-KR')}원`);
   const lines = [
     `${inv.supplier?.name || ''} → ${inv.buyer?.name || ''}`,
     `작성일자 ${inv.date.replace(/^(\d{4})(\d{2})(\d{2}).*/, '$1-$2-$3')} · 합계 ${won(inv.grandTotal)}`,
     '',
-    inv.signature
+    signer === '국세청'
       ? '국세청 전자서명이 들어 있는 원본 XML입니다. 진위는 홈택스 [전자세금계산서 조회]에서 승인번호로 확인할 수 있습니다.'
-      : '전자서명이 없는 XML입니다. 진위는 홈택스에서 확인하세요.',
+      : signer
+        ? `전자서명(${signer})이 들어 있는 원본 XML입니다. 진위는 홈택스 [전자세금계산서 조회]에서 승인번호로 확인할 수 있습니다.`
+        : '전자서명이 없는 XML입니다. 진위는 홈택스에서 확인하세요.',
     '화면의 PDF는 보기·인쇄용 사본입니다. 법적 원본인 XML은 저장 메뉴의 [원본 XML 저장]으로 보관하세요.',
   ];
   if (differences.length) {
@@ -2668,7 +2670,7 @@ function showAbout() {
         h('li', {}, '전자서명(인증서)이 들어 있던 PDF는 편집하면 그 인증이 더 이상 유효하지 않습니다.'),
         h('li', {}, '비밀번호로 열었던 PDF를 저장하면 비밀번호가 없는 파일이 됩니다.'),
         h('li', {}, '한글(HWP) 문서는 이 기기에서 PDF로 변환해 엽니다. 원본 글꼴 대신 나눔명조·나눔고딕을 쓰므로 글자 모양과 줄 안 간격이 조금 다를 수 있습니다. 결과는 PDF로 저장됩니다. 양식의 표 칸은 [편집 → 한글 칸]으로 채워 한글(HWP) 파일로도 저장할 수 있습니다 (오픈소스 kordoc, MIT 라이선스로 원본 서식을 그대로 둔 채 칸의 글자만 바꿉니다). 개방형 문서(HWPX)와 암호·배포용 문서는 열 수 없습니다.'),
-        h('li', {}, '국세청 전자세금계산서: 홈택스 보안메일(.html)은 사업자등록번호로 이 기기에서 풀고(SEED·AES), 표준 XML(법적 원본)을 세금계산서 서식 PDF로 보여 줍니다. 메일 원본 화면도 볼 수 있으며, 홈택스 서버에는 접속하지 않습니다. 사업자등록번호는 [이 기기에 기억하기]를 켰을 때만 이 기기에 저장됩니다. 전자서명의 진위는 홈택스에서 승인번호로 확인하세요. 저장 메뉴의 [원본 XML 저장]으로 원본을 보관할 수 있습니다.'),
+        h('li', {}, '국세청 전자세금계산서: 홈택스·네이버(UnisignWeb) 보안메일(.html)은 사업자등록번호로 이 기기에서 풀고(SEED·AES), 표준 XML(법적 원본)을 세금계산서 서식 PDF로 보여 줍니다. 메일 원본 화면도 볼 수 있으며, 홈택스 서버에는 접속하지 않습니다. 사업자등록번호는 [이 기기에 기억하기]를 켰을 때만 이 기기에 저장됩니다. 전자서명의 진위는 홈택스에서 승인번호로 확인하세요. 저장 메뉴의 [원본 XML 저장]으로 원본을 보관할 수 있습니다.'),
       ),
       h('p', { class: 'muted small' }, 'PDF.js · pdf-lib · qpdf · Tesseract.js · 나눔고딕/나눔명조(SIL OFL)를 사용합니다.'),
       h('p', { class: 'muted small' }, '본 제품은 한글과컴퓨터의 한/글 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다.'),

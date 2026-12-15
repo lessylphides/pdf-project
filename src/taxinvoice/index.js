@@ -1,20 +1,28 @@
 // Electronic tax invoices: the National Tax Service's encrypted e-mail
 // (.html) or the standard XML itself, shown as a PDF made on this device.
 import { SecureMailError, isSecureMail, openSecureMail, readHeader } from './securemail.js';
-import { TaxInvoiceError, decodeEntities, formatAmount, formatId, parseTaxInvoice } from './parse.js';
+import { TaxInvoiceError, decodeEntities, formatAmount, formatId, parseTaxInvoice, signerName } from './parse.js';
 import { renderTaxInvoice } from './render.js';
+import { isUnisignMail, openUnisignMail, unisignNumberKind } from './unisignmail.js';
 
 export { SecureMailError, TaxInvoiceError };
 
 const head = (bytes) => new TextDecoder().decode(bytes.subarray(0, Math.min(bytes.length, 4096))).replace(/^﻿/, '');
 
-/** 'mail' (Hometax secure mail), 'xml' (standard tax invoice XML) or null. */
+/**
+ * 'mail' (Hometax secure mail), 'unisign' (secure mail made with the
+ * UnisignWeb module, e.g. Naver's e-tax invoices), 'xml' (standard tax
+ * invoice XML), 'html' (another web page) or null.
+ */
 export function taxInvoiceKind(bytes) {
   const start = head(bytes);
   if (/<(\w+:)?TaxInvoice[\s>]/.test(start)) return 'xml';
   if (/^\s*</.test(start) && /<html|<!doctype html/i.test(start)) {
     // The hidden fields come right after <body>; check the whole text to be sure.
-    return isSecureMail(new TextDecoder().decode(bytes)) ? 'mail' : 'html';
+    const text = new TextDecoder().decode(bytes);
+    if (isSecureMail(text)) return 'mail';
+    if (isUnisignMail(text)) return 'unisign';
+    return 'html';
   }
   return null;
 }
@@ -46,14 +54,30 @@ export async function openTaxInvoice(bytes, name, askPassword, env) {
     body = opened.body;
     xmlFiles = opened.attachments.filter((a) => taxInvoiceKind(a.bytes) === 'xml');
     if (!xmlFiles.length) throw new TaxInvoiceError('보안메일은 열었지만 세금계산서 XML 첨부가 없습니다.');
+  } else if (kind === 'unisign') {
+    const html = new TextDecoder().decode(bytes);
+    const hint = unisignNumberKind(html) === 'resident'
+      ? '주민등록번호(13자리)를 입력하세요.'
+      : '공급받는 사업자의 사업자등록번호(10자리)를 입력하세요.';
+    let opened = null;
+    let wrong = false;
+    while (!opened) {
+      const pw = await askPassword(hint, wrong);
+      if (pw == null) return null;
+      opened = openUnisignMail(html, pw);
+      wrong = !opened;
+    }
+    const invoiceName = (name || 'invoice').replace(/\.html?$/i, '') + '.xml';
+    xmlFiles = [{ name: invoiceName, bytes: opened.xml }];
   } else if (kind === 'html') {
-    throw new TaxInvoiceError('국세청 보안메일이 아닌 HTML 파일입니다. 홈택스에서 받은 세금계산서 메일 첨부(.html)나 XML 파일을 열어 주세요.');
+    throw new TaxInvoiceError('세금계산서 보안메일로 알아볼 수 없는 HTML 파일입니다. 지금은 홈택스(국세청)와 네이버 등 UnisignWeb 방식의 세금계산서 메일, 그리고 XML 파일을 열 수 있습니다.');
   } else {
     throw new TaxInvoiceError('전자세금계산서 파일이 아닙니다.');
   }
   const invoice = parseTaxInvoice(xmlFiles[0].bytes);
   const pdf = await renderTaxInvoice(invoice, env);
-  return { pdf, invoice, xmlFiles, mailBody: body, differences: body ? compareWithMail(invoice, body) : [] };
+  const signer = invoice.signature ? signerName(invoice.signature.subject) || '서명자 이름 없음' : null;
+  return { pdf, invoice, xmlFiles, signer, mailBody: body, differences: body ? compareWithMail(invoice, body) : [] };
 }
 
 const norm = (s) => String(s ?? '').replace(/[^\p{L}\p{N}]/gu, '');
