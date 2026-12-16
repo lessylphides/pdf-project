@@ -557,6 +557,10 @@ button:disabled { cursor: default; opacity: 0.38; }
 textarea.field { resize: vertical; line-height: 1.5; }
 .mail-original { width: 100%; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: #fff; margin-top: 8px; }
 .sheet.wide { max-width: 900px; }
+.split-list { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+.split-row { display: flex; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); font-size: 14px; }
+.split-row.big { color: var(--danger); background: var(--danger-soft); }
+.split-chip-label { align-self: center; }
 .hwp-boxes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .hwp-boxes[hidden] { display: none; }
 .field-error { color: var(--danger); font-size: 14px; margin: 6px 0 0; }
