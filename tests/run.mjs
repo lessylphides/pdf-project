@@ -601,6 +601,74 @@ try {
     await c4.close();
   }
 
+  step('쪽 범위로 나눠 저장 (사진 PDF)');
+  {
+    // iPhone: the files go to the share sheet (recorded here with their names and bytes).
+    const c5 = await browser.newContext({ ...devices['iPhone 13'] });
+    await c5.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', { get: () => 'iPhone' });
+      window.__sharedFiles = [];
+      navigator.canShare = (d) => !!d?.files?.length;
+      navigator.share = async (d) => {
+        for (const f of d.files) {
+          const b = new Uint8Array(await f.arrayBuffer());
+          let s = ''; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
+          window.__sharedFiles.push({ name: f.name, b64: btoa(s) });
+        }
+      };
+    });
+    const p5 = await c5.newPage();
+    p5.on('pageerror', (e) => { errors.push(e.message); console.log(`    [pageerror] ${e.message}`); });
+    await p5.goto(`${url}?debug`);
+    // A photo-only PDF: 8 pages, each with its own noise picture (like a scanned catalogue).
+    const jpg = Buffer.from(await p5.evaluate(() => {
+      const c = document.createElement('canvas'); c.width = 700; c.height = 900;
+      const g = c.getContext('2d'); const d = g.createImageData(700, 900);
+      for (let i = 0; i < d.data.length; i++) d.data[i] = (i % 4 === 3) ? 255 : (Math.random() * 256) | 0;
+      g.putImageData(d, 0, 0);
+      return c.toDataURL('image/jpeg', 0.9).split(',')[1];
+    }), 'base64');
+    const photo = await PDFDocument.create();
+    for (let i = 0; i < 8; i++) {
+      const img = await photo.embedJpg(jpg);
+      photo.addPage([595, 842]).drawImage(img, { x: 20, y: 40, width: 555, height: 760 });
+    }
+    const photoBytes = Buffer.from(await photo.save());
+    await p5.setInputFiles('#file-open', { name: 'catalogue.pdf', mimeType: 'application/pdf', buffer: photoBytes });
+    await p5.waitForSelector('.page-canvas');
+    await p5.locator('#btn-share').click();
+    await p5.locator('.menu-item[data-value="split"]').click();
+    await p5.waitForSelector('.sheet-wrap.open h2:has-text("쪽 범위로 나눠 저장")', { timeout: 30_000 });
+    await p5.waitForTimeout(400);
+    const auto = await p5.locator('.sheet-wrap.open input.field').inputValue();
+    check(auto === '1-8', `자동 나누기: 기준보다 작은 파일은 한 개로 (${auto})`);
+    await p5.locator('.sheet-wrap.open input.field').fill('1-4, 5-8');
+    const rows = await p5.locator('.sheet-wrap.open .split-row').allTextContents();
+    check(rows.length === 2 && rows[0].startsWith('1-4쪽 (4쪽)') && /약 [\d.]+MB/.test(rows[0]), `범위별 예상 크기 표시 (${rows.join(' | ')})`);
+    await p5.locator('.sheet-wrap.open input.field').fill('1-4, 9');
+    check(await p5.locator('.sheet-wrap.open .field-error').textContent() === '9: 이 문서는 1~8쪽입니다.', '없는 쪽은 알려 줌');
+    await p5.locator('.sheet-wrap.open input.field').fill('1-4, 5-8');
+    const est = (await p5.locator('.sheet-wrap.open .split-row').allTextContents()).map((t) => Number(/약 ([\d.]+)MB/.exec(t)?.[1] || 0));
+    await p5.locator('.sheet-wrap.open .sheet').getByRole('button', { name: '저장', exact: true }).click();
+    // Making the files may take long enough that the share sheet needs a fresh tap.
+    await Promise.race([
+      p5.waitForFunction(() => window.__sharedFiles.length >= 2, null, { timeout: 60_000 }),
+      p5.waitForSelector('.sheet-wrap.open h2:has-text("파일 준비 완료")', { timeout: 60_000 }).then(async () => {
+        await p5.waitForTimeout(400);
+        await p5.locator('.sheet-wrap.open .sheet').getByRole('button', { name: '저장 · 공유', exact: true }).click();
+        await p5.waitForFunction(() => window.__sharedFiles.length >= 2, null, { timeout: 30_000 });
+      }),
+    ]).catch(() => {});
+    const parts = (await p5.evaluate(() => window.__sharedFiles)).map((f) => ({ name: f.name, bytes: Buffer.from(f.b64, 'base64') }));
+    parts.sort((a, b) => a.name.localeCompare(b.name));
+    const counts = await Promise.all(parts.map(async (f) => (await PDFDocument.load(f.bytes)).getPageCount()));
+    check(parts.length === 2 && parts[0].name === 'catalogue_1-4쪽.pdf' && parts[1].name === 'catalogue_5-8쪽.pdf' && counts.join() === '4,4', `두 파일로 저장 (${parts.map((f) => f.name).join(', ')}; 쪽수 ${counts.join('/')})`);
+    const mb = parts.map((f) => f.bytes.length / 1048576);
+    check(mb.every((m, i) => Math.abs(m - est[i]) <= Math.max(0.15, est[i] * 0.1)) && mb[0] + mb[1] < photoBytes.length / 1048576 * 1.1,
+      `실제 크기가 예상과 맞고 사진은 그대로 (예상 ${est.join('/')}MB, 실제 ${mb.map((m) => m.toFixed(1)).join('/')}MB, 원본 ${(photoBytes.length / 1048576).toFixed(1)}MB)`);
+    await c5.close();
+  }
+
   step('iPad 화면');
   for (const [name, device] of [['20-ipad-portrait', devices['iPad Pro 11']], ['21-ipad-landscape', devices['iPad Pro 11 landscape']]]) {
     const c2 = await browser.newContext({ ...device });

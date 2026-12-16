@@ -2418,14 +2418,14 @@ async function collectFormValues() {
   return [...byName.values()];
 }
 
-async function buildPdf() {
+async function buildPdf(pages = state.pages) {
   closeEditor();
   // Focused form inputs commit their value on blur.
   document.activeElement?.blur?.();
   await new Promise((r) => setTimeout(r, 30));
   const { exportPdf } = await import('./save.js');
   const formValues = await collectFormValues();
-  const out = await exportPdf({ sources: state.sources, pages: state.pages, images: state.images, formValues });
+  const out = await exportPdf({ sources: state.sources, pages, images: state.images, formValues });
   const problems = [];
   if (out.missing.length) problems.push(`글꼴에 없는 문자가 있어 저장 파일에서 빠졌습니다: ${out.missing.join(' ')}`);
   if (out.formErrors.length) problems.push(`입력 칸 일부를 저장하지 못했습니다: ${out.formErrors.join(', ')}`);
@@ -2577,6 +2577,7 @@ async function saveMenu() {
       : item('download', '편집한 PDF 다운로드', `${defaultName()} · 다운로드 폴더에 저장`, 'download'),
     item('saveAs', '다른 이름으로 저장', IS_IOS ? '파일 이름을 정한 뒤 "파일에 저장"으로 폴더 선택' : (window.showSaveFilePicker ? '파일 이름과 저장할 폴더를 직접 선택' : '파일 이름을 정해 다운로드 폴더에 저장'), 'saveas'),
     state.hwp ? item('edit', '한글 파일(HWP)로 저장', `${hwpSaveName()} · 표 칸에 쓴 내용만 들어갑니다`, 'hwp') : null,
+    state.pages.length > 1 ? item('copy', '쪽 범위로 나눠 저장', '큰 파일을 쪽 범위별 여러 파일로 · 사진 화질은 그대로', 'split') : null,
     state.taxXml.length ? item('download', '원본 XML 저장', `전자세금계산서 ${state.taxXml.length}건 · 법적 원본(국세청 표준 XML)`, 'taxxml') : null,
     h('p', { class: 'muted small menu-note' }, state.hwp
       ? '원본 파일은 바뀌지 않습니다. PDF에는 모든 편집이, 한글 파일에는 [한글 칸]으로 채운 내용만 들어갑니다 (글자 입력·서명·주석·페이지 편집은 PDF에만).'
@@ -2592,6 +2593,7 @@ async function saveMenu() {
   else if (v === 'saveas') saveAs();
   else if (v === 'hwp') saveHwp();
   else if (v === 'taxxml') saveTaxXml();
+  else if (v === 'split') splitSave();
 }
 
 /** Saves the original tax invoice XML files (the legal originals). */
@@ -2607,6 +2609,93 @@ async function saveTaxXml() {
 // ---------------------------------------------------------------------------
 // Menu
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Saving page ranges as separate files (e.g. a 49MB photo catalogue as two
+// files under 30MB). Pictures keep their quality.
+// ---------------------------------------------------------------------------
+
+const SPLIT_LIMITS = [10, 20, 25];
+
+async function splitSave() {
+  if (state.pages.length < 2) return;
+  const split = await import('./split.js');
+  const { MB, autoRanges, formatMB, formatRange, formatRanges, pageFootprints, parseRanges, rangeSize } = split;
+  let fp;
+  try {
+    fp = await withBusy('쪽마다 크기를 재는 중…', () => pageFootprints(state.sources, state.pages, state.images));
+  } catch (err) {
+    return showError('쪽 크기를 계산하지 못했습니다', err);
+  }
+  const n = state.pages.length;
+  let limit = readPref('splitLimitMB', 25);
+  if (!SPLIT_LIMITS.includes(limit)) limit = 25;
+  const input = h('input', { class: 'field', type: 'text', inputmode: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '예: 1-20, 21-40' });
+  const list = h('div', { class: 'split-list' });
+  const error = h('p', { class: 'field-error', hidden: true });
+  const chips = h('div', { class: 'hwp-boxes' });
+  const fill = () => { input.value = formatRanges(autoRanges(fp, limit * MB)); update(); };
+  const renderChips = () => chips.replaceChildren(h('span', { class: 'muted small split-chip-label' }, '자동 나누기:'),
+    ...SPLIT_LIMITS.map((mb) => h('button', {
+      type: 'button', class: `chip${mb === limit ? ' active' : ''}`,
+      onclick: () => { limit = mb; writePref('splitLimitMB', mb); renderChips(); fill(); },
+    }, `${mb}MB 이하`)));
+  let parsed = null;
+  function update() {
+    parsed = parseRanges(input.value, n);
+    error.hidden = !parsed.error;
+    error.textContent = parsed.error || '';
+    list.replaceChildren(...(parsed.ranges || []).map((r) => {
+      const size = rangeSize(fp, r.from, r.to);
+      const big = size > limit * MB;
+      return h('div', { class: `split-row${big ? ' big' : ''}` },
+        h('span', {}, `${formatRange(r)}쪽 (${r.to - r.from + 1}쪽)`),
+        h('span', {}, `약 ${formatMB(size)}${big ? ' · 기준보다 큼' : ''}`));
+    }));
+  }
+  input.addEventListener('input', update);
+  renderChips();
+  fill();
+  const v = await showSheet({
+    title: '쪽 범위로 나눠 저장',
+    content: h('div', { class: 'prompt-form' },
+      h('p', { class: 'dialog-text' }, `${n}쪽 · 전체 약 ${formatMB(rangeSize(fp, 0, n - 1))}`),
+      chips,
+      h('label', { class: 'field-label' }, '쪽 범위 (쉼표로 구분, 고칠 수 있음)'),
+      input, error, list,
+      h('p', { class: 'muted small' }, '범위마다 따로 PDF 파일이 됩니다. 사진 화질은 그대로이고, 크기는 미리 잰 값이라 실제와 조금 다를 수 있습니다. 한 쪽이 기준보다 크면 그 쪽은 더 줄일 수 없습니다.')),
+    actions: [
+      { label: '취소', value: null },
+      { label: '저장', primary: true, value: 'ok', onClick: () => { update(); return !parsed.error; } },
+    ],
+  });
+  if (v !== 'ok' || !parsed?.ranges?.length) return;
+  const base = state.fileName.replace(/\.pdf$/i, '');
+  const files = [];
+  const problems = new Set();
+  try {
+    await withBusy('나눠 저장할 파일을 만드는 중…', async () => {
+      for (let i = 0; i < parsed.ranges.length; i++) {
+        const r = parsed.ranges[i];
+        setBusyText(`파일을 만드는 중… ${i + 1}/${parsed.ranges.length} (${formatRange(r)}쪽)`);
+        const built = await buildPdf(state.pages.slice(r.from, r.to + 1));
+        built.problems.forEach((p) => problems.add(p));
+        files.push(new File([built.bytes], `${base}_${formatRange(r)}쪽.pdf`, { type: 'application/pdf' }));
+      }
+    });
+  } catch (err) {
+    return showError('나눠 저장하지 못했습니다', err);
+  }
+  try {
+    await deliverFiles(files, async () => {
+      markSaved();
+      toast(`${files.length}개 파일로 저장했습니다: ${files.map((f) => `${f.name.replace(/^.*_/, '').replace(/\.pdf$/, '')} ${formatMB(f.size)}`).join(', ')}`, { duration: 7000 });
+      if (problems.size) await alertDialog([...problems].join('\n\n'), '확인이 필요합니다');
+    });
+  } catch (err) {
+    showError('저장하지 못했습니다', err);
+  }
+}
 
 function setPencilOnly(on) {
   state.pencilOnly = on;
@@ -2759,6 +2848,7 @@ function renderToolbar() {
         actionButton('pageAdd', '빈 페이지', insertBlank, { disabled: !has }),
         actionButton('fileAdd', 'PDF 추가', () => $('file-append').click(), { disabled: !has }),
         actionButton('trash', '페이지 삭제', deletePage, { disabled: state.pages.length <= 1 }),
+        actionButton('copy', '나눠 저장', splitSave, { disabled: state.pages.length <= 1 }),
         actionButton('ocr', '문자 인식', () => runOcr(false), { disabled: !has }),
       );
       break;

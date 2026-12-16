@@ -435,3 +435,4 @@ function addNoteAnnotation(doc, page, a, X, Y) {
     P: page.ref,
   });
 }
+
